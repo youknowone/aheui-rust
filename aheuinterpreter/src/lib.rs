@@ -1838,20 +1838,20 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             trace_eagerness_override().unwrap_or(20),
         );
 
-        // ALL_OPTS minus `unroll`. Peeling the preamble buys this driver
-        // little — the loop body carries almost nothing loop-invariant to
-        // hoist, because every operation reads or writes the mutable selected
-        // stack — and the two-phase walk of a ~27k-op logo recording already
-        // costs more than the 120 ms wall this host has recorded. Unread
-        // JUMP constants that would specialize the single label are rewritten
-        // back onto the LABEL boxes (`despecialize_unread_closing_jump_slots`),
-        // so the simple-loop entry stays general without a peel.
+        // Every pass, `unroll` included. Peeling hoists the `stackok` /
+        // `is_queue` / capacity guards out of the many short loops a program
+        // like aheui.aheui compiles, and that is worth a second optimizer
+        // pass there. It is not worth one on a whole-program recording —
+        // logo's single ~25k-op loop optimizes to the same body either way —
+        // so `disable_unrolling` sends those down the simple-loop path.
+        // 6000 is RPython's default `trace_limit`: the longest recording a
+        // default-configured driver would ever hand to the peeler.
         // `AHEUI_ENABLE_OPTS` overrides the list.
-        const ENABLE_OPTS: &str = "intbounds:rewrite:virtualize:string:pure:earlyforce:heap";
         match std::env::var("AHEUI_ENABLE_OPTS") {
             Ok(text) => driver.set_param_enable_opts(&text),
-            Err(_) => driver.set_param_enable_opts(ENABLE_OPTS),
+            Err(_) => driver.set_param_enable_opts("all"),
         }
+        driver.set_param("disable_unrolling", 6000);
 
         // `--jit` pairs land after the environment-derived settings above: an
         // argument on the command line outranks an ambient variable. `stack_cap`
