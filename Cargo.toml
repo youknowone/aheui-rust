@@ -70,3 +70,12 @@ mimalloc = "0.1"
 [profile.release]
 opt-level = 3
 lto = "fat"
+
+[dev-dependencies]
+parking_lot = "0.12"
+
+# Own `#[global_allocator]`; mimalloc is applied in the bin target only.
+[[example]]
+name = "allocsites"
+required-features = ["jit"]
+
