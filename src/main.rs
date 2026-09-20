@@ -1,3 +1,9 @@
+// The JIT's trace compiler is allocation-heavy; the system allocator costs
+// it about 5% of a run's instructions.
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(not(any(feature = "naive", feature = "jit")))]
 compile_error!("at least one of features `naive` or `jit` must be enabled");
 
