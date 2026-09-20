@@ -23,6 +23,8 @@
 //! | `AHEUI_ALLOCSITES_BUDGET` | 20000 | stop capturing after this many stacks |
 //! | `AHEUI_ALLOCSITES_EVERY` | 1 | capture 1 in N of the eligible allocations |
 //! | `AHEUI_ALLOCSITES_ROWS` | 40 | how many site rows to print |
+//! | `AHEUI_ALLOCSITES_LINES` | unset | append `@file:line` to each frame (needs line tables) |
+//! | `AHEUI_ALLOCSITES_SIZES` | unset | split each site by request size |
 
 use parking_lot::Mutex;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -79,18 +81,23 @@ fn count_program_alloc(size: usize) {
     let n = TOTAL_ALLOCS.fetch_add(1, Relaxed) + 1;
     TOTAL_BYTES.fetch_add(size as u64, Relaxed);
     if CAPTURE_ON.load(Relaxed) {
-        maybe_capture(n);
+        maybe_capture(n, size);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn record_site() {
+fn record_site(size: usize) {
     if IN_CAPTURE.try_with(|c| c.replace(true)).unwrap_or(true) {
         return;
     }
     let bt = Backtrace::force_capture();
-    let sig = interesting_frames(&format!("{bt}"));
+    let mut sig = interesting_frames(&format!("{bt}"));
+    // `AHEUI_ALLOCSITES_SIZES=1` splits a site by request size, which names
+    // the allocated type when one inlined frame hides several of them.
+    if !sig.is_empty() && std::env::var_os("AHEUI_ALLOCSITES_SIZES").is_some() {
+        sig = format!("[{size}B] {sig}");
+    }
     if !sig.is_empty() {
         match SITES.try_lock() {
             Some(mut guard) => {
@@ -110,7 +117,7 @@ fn record_site() {
 /// Decide whether this allocation is inside the capture window. Runs on every
 /// allocation once capture is on, so it is loads and one modulo.
 #[inline]
-fn maybe_capture(n: u64) {
+fn maybe_capture(n: u64, size: usize) {
     if n <= AFTER.load(Relaxed) {
         return;
     }
@@ -122,7 +129,7 @@ fn maybe_capture(n: u64) {
     if every > 1 && eligible % every != 0 {
         return;
     }
-    record_site();
+    record_site(size);
 }
 
 unsafe impl GlobalAlloc for Counting {
@@ -280,12 +287,33 @@ fn compact_frame(line: &str) -> Option<String> {
 
 /// Keep the frames naming this system; drop libstd, the allocator shim and the
 /// capture machinery. A raw backtrace here is tens of frames.
+///
+/// With `AHEUI_ALLOCSITES_LINES=1` each kept frame carries the `file:line` of
+/// the `at` line that follows it, which is what separates the allocation
+/// points of one large inlined function. Needs a build with line tables.
 fn interesting_frames(bt: &str) -> String {
-    bt.lines()
-        .filter_map(compact_frame)
-        .take(8)
-        .collect::<Vec<_>>()
-        .join(" <- ")
+    let with_lines = std::env::var_os("AHEUI_ALLOCSITES_LINES").is_some();
+    let lines: Vec<&str> = bt.lines().collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let Some(frame) = compact_frame(line) else {
+            continue;
+        };
+        let located = lines
+            .get(i + 1)
+            .map(|next| next.trim())
+            .filter(|next| with_lines && next.starts_with("at "))
+            .map(|next| {
+                let path = next[3..].rsplitn(2, ':').nth(1).unwrap_or(&next[3..]);
+                let file = path.rsplit('/').next().unwrap_or(path);
+                format!("{frame}@{file}")
+            });
+        out.push(located.unwrap_or(frame));
+        if out.len() == 8 {
+            break;
+        }
+    }
+    out.join(" <- ")
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
