@@ -164,7 +164,7 @@ fn aheui_census_mainloop() {
             "aheui mainloop census",
             driver(
                 &["interp", "mainloop"],
-                &["pc", "stackok", "is_queue", "program"],
+                &["pc", "stackok", "kind", "program"],
                 &["stacksize", "storage", "selected"],
             ),
         );

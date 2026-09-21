@@ -4,6 +4,8 @@
 //   greens = [pc, stackok, is_queue, program]
 //   reds   = [stacksize, storage, selected]
 //   storage = linked list stacks
+// Pyre carries `kind` (stack/queue/port/band) as the green in place of
+// `is_queue`, written only where `selected` is written.
 //
 // `bm` is a fifth green with no counterpart upstream. It carries the dual-mode
 // encoding — Aheui runs values as raw machine words until one overflows — and
@@ -961,6 +963,15 @@ fn banded_pool_count(program: &Program) -> usize {
     if count > VAL_QUEUE { VAL_QUEUE } else { count }
 }
 
+/// Selected-storage class, carried as a scalar virtualizable so OP_SEL can
+/// write it once from a green operand and every later arm can test the
+/// resulting Const. Queue and port win over band because a banded pool
+/// count may include those two indices while still skipping their rings.
+const KIND_STACK: usize = 0;
+const KIND_QUEUE: usize = 1;
+const KIND_PORT: usize = 2;
+const KIND_BAND: usize = 3;
+
 /// Trace-time state for the Aheui JIT: the reds `mainloop` carries.
 ///
 /// `aheui.py` keeps them as `stacksize`, `storage` and `selected`, where
@@ -1000,6 +1011,9 @@ struct AheuiState {
     /// this is the depth the pool will have *after* the op; each arm reaches
     /// its operands at a fixed literal offset from it.
     sp: usize,
+    /// Class of the selected storage: stack / queue / port / band.
+    /// Written only where `selected` is written.
+    kind: usize,
     /// `state.storage.pools[selected]` packed as `usize`; the `state_fields`
     /// block below tracks it as `ref(ListBase)`.
     selected_ref: usize,
@@ -1586,6 +1600,7 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
         selected: int(usize),
         stacksize: int(i64),
         sp: int(usize),
+        kind: int(usize),
         // The selected list's object reference. Carried in the ref register
         // bank as a genuine `InputArgRef` so it can be promoted with
         // `ref_guard_value` and passed to the monomorphic storage helpers as a
@@ -1780,19 +1795,15 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
     },
     // rpaheui/aheui/aheui.py: greens=['pc','stackok','is_queue','program'].
     //
-    // `bind_pre_merge_point_stmts` registers body-local bindings before green
-    // resolution. Therefore a synthesized
-    // `let is_queue = state.selected == 21usize;` flows through
-    // `resolve_greens` and `emit_promote_greens` as an ordinary green.
-    //
-    // The dispatch arms keep their `state.selected == 21usize` /
-    // `state.selected == 27usize` 3-way structure — pyre's discriminator
-    // is finer-grained than rpaheui's 2-way `is_queue` (Port is split
-    // out from the stack family), and within a trace specialised by
-    // `guard_value(selected)` the comparison folds to a constant and
-    // only the live branch reaches the optimised IR.
+    // `is_queue` is a function of `selected` and changes only in OP_SEL, from
+    // the green-pc operand. Carrying the 4-way class as the scalar vable
+    // `kind` (written at the same sites as `selected`) lets the merge point
+    // promote `let kind = state.kind` instead of re-deriving the class from
+    // the red `selected` every instruction. After the first GuardValue the
+    // vable box is a Const, so later merge points in the same trace record
+    // nothing and arm tests of `kind` fold.
     // `bm` is pyre's own fifth green — see the module header. It binds through
-    // the same pre-merge-point walker as `is_queue`. `bands` and `cap` stay
+    // the same pre-merge-point walker as `kind`. `bands` and `cap` stay
     // as no-arg `elidable_int_cannot_raise` calls (`jit_band_count` /
     // `jit_cap`); promoting them at every merge only re-guards values that
     // cannot change for the life of the run.
@@ -1800,10 +1811,8 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
     // `stackok` must stay green. `jit_effective_stacksize_delta(op, stackok)`
     // folds only when the polarity is a merge-point constant; dropping it
     // left logo's body at ~21k residual ops (~10s) and aheui.aheui(99dan)
-    // about 3× slower. `is_queue` is already a function of the red
-    // `selected`, but promoting it does not change the aheui.aheui
-    // guard-failure count (still ~11k), so it stays with rpaheui.
-    greens = [pc, stackok, is_queue, bm, program],
+    // about 3× slower.
+    greens = [pc, stackok, kind, bm, program],
     recover = refresh_state_from_storage,
     switch_dispatch = true,
     native_tag_small = { jit_retag_small },
@@ -1837,7 +1846,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
     #[allow(unused_assignments, unused_variables)]
     let mut stackok = false;
     #[allow(unused_assignments, unused_variables)]
-    let mut is_queue = false;
+    let mut kind = 0usize;
     #[allow(unused_assignments, unused_variables)]
     let mut bm = jit_bigint_mode();
 
@@ -1869,7 +1878,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         driver.set_param("trace_eagerness", trace_eagerness_override().unwrap_or(20));
 
         // Every pass, `unroll` included. Peeling hoists the `stackok` /
-        // `is_queue` / capacity guards out of the many short loops a program
+        // `kind` / capacity guards out of the many short loops a program
         // like aheui.aheui compiles, and that is worth a second optimizer
         // pass there. It is not worth one on a whole-program recording —
         // logo's single ~25k-op loop optimizes to the same body either way —
@@ -1936,6 +1945,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         selected: 0,
         stacksize: 0,
         sp: 0,
+        kind: 0,
         selected_ref: 0,
         storage_ref: 0,
     };
@@ -1959,6 +1969,8 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         None => state.vals.len() / cap_selected(),
     };
     BAND_COUNT.store(arms, std::sync::atomic::Ordering::Relaxed);
+    // `selected` starts at 0, which is neither the queue nor the port.
+    state.kind = if 0 < arms { KIND_BAND } else { KIND_STACK };
 
     // Storage was moved into state — refresh self-referencing pointers.
     state.storage.refresh_pools();
@@ -2020,16 +2032,16 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         }
         let mut stackok = program.get_req_size(pc) as i64 <= state.stacksize;
         // rpaheui/aheui/aheui.py sets `is_queue = (value == VAL_QUEUE)`
-        // inside OP_SEL; pyre recomputes it pre-merge-point from the
-        // canonical source (`state.selected == VAL_QUEUE`) so the body-local
-        // binding pass can expose it to `resolve_greens` as a green.
-        let is_queue = state.selected == 21usize;
+        // inside OP_SEL and carries it between SELs. The 4-way class lives
+        // in the vable `kind` and is promoted here, not re-derived from
+        // the red `selected`.
+        let kind = state.kind;
         // The dual-mode encoding, read once per dispatch so it reaches the
         // merge-point key. Bound here rather than hoisted out of the loop
         // because the flip has to change the key the moment it happens.
         let bm = jit_bigint_mode();
         // The declared band count, bound alongside `bm` so an arm's
-        // `state.selected < bands` test folds inside a specialised trace.
+        // band-class test folds inside a specialised trace.
         let bands = jit_band_count() as usize;
         // The ring size and its index mask, bound the same way: an arm's
         // `sp >= cap` tier test and `& cap_mask` slot arithmetic fold inside
@@ -2079,29 +2091,29 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 if !stackok {
                     pc = program.get_label(pc - 1);
                     stackok = program.get_req_size(pc) as i64 <= state.stacksize;
-                    can_enter_jit!(driver, pc, &mut state, program, || {}, pc, state.stacksize; pc, stackok, is_queue, bm, program);
+                    can_enter_jit!(driver, pc, &mut state, program, || {}, pc, state.stacksize; pc, stackok, kind, bm, program);
                     continue;
                 }
             }
             OP_JMP => {
                 pc = program.get_label(pc - 1);
                 stackok = program.get_req_size(pc) as i64 <= state.stacksize;
-                can_enter_jit!(driver, pc, &mut state, program, || {}, pc, state.stacksize; pc, stackok, is_queue, bm, program);
+                can_enter_jit!(driver, pc, &mut state, program, || {}, pc, state.stacksize; pc, stackok, kind, bm, program);
                 continue;
             }
             OP_BRZ => {
                 // The pop is the same for every storage, and the zero test is
                 // one comparison on the popped `Val` either way.
-                let pop_word = if is_queue {
+                let pop_word = if kind == KIND_QUEUE {
                     jit_win_store(lj::queue_pop(state.selected_ref))
-                } else if state.selected < bands {
+                } else if kind == KIND_BAND {
                     let top_slot = state.selected * cap + (state.sp & cap_mask);
                     let word = state.vals[top_slot];
                     if state.sp >= cap {
                         state.vals[top_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                     }
                     word
-                } else if state.selected == VAL_PORT {
+                } else if kind == KIND_PORT {
                     jit_win_store(lj::pop_base_known_nonempty(state.selected_ref))
                 } else {
                     jit_win_store(lj::stack_pop(state.selected_ref))
@@ -2115,7 +2127,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 if pop_word == zero_word {
                     pc = program.get_label(pc - 1);
                     stackok = program.get_req_size(pc) as i64 <= state.stacksize;
-                    can_enter_jit!(driver, pc, &mut state, program, || {}, pc, state.stacksize; pc, stackok, is_queue, bm, program);
+                    can_enter_jit!(driver, pc, &mut state, program, || {}, pc, state.stacksize; pc, stackok, kind, bm, program);
                     continue;
                 }
             }
@@ -2123,13 +2135,13 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         }
 
         match op {
-            // `selected.<op>()`, branched on the `is_queue` green. The trace
+            // `selected.<op>()`, branched on the `kind` green. The trace
             // specializes per value, so only one branch survives in compiled
             // code: a concrete `stack_*` or `queue_*` helper reached through
             // `selected_ref`, the `ref(Stack)` state scalar pointing at the
             // selected storage. Port falls through to polymorphic dispatch.
             //
-            // The banded arm — `selected < bands` — runs the same binary op
+            // The banded arm — `kind == KIND_BAND` — runs the same binary op
             // over the ring instead of the chain. `sp` is the depth after the
             // op, so the operands sit at `sp` and `sp - 1` and the result takes
             // the lower slot, the shape `linkedlist.py` has over the chain. At
@@ -2138,13 +2150,13 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             // popped operand just vacated, which is the same ring slot.
             OP_ADD => {
                 if stackok {
-                    if is_queue {
+                    if kind == KIND_QUEUE {
                         if bm != 0 {
                             lj::queue_add(state.selected_ref);
                         } else {
                             lj::queue_add_raw(state.selected_ref);
                         }
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let r1_slot = state.selected * cap + (state.sp & cap_mask);
                         let r2_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
                         let r1 = state.vals[r1_slot];
@@ -2158,7 +2170,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         if state.sp >= cap {
                             state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         jit_storage_add(state.storage_ref, state.selected);
                     } else if bm != 0 {
                         lj::stack_add(state.selected_ref);
@@ -2169,13 +2181,13 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             }
             OP_SUB => {
                 if stackok {
-                    if is_queue {
+                    if kind == KIND_QUEUE {
                         if bm != 0 {
                             lj::queue_sub(state.selected_ref);
                         } else {
                             lj::queue_sub_raw(state.selected_ref);
                         }
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let r1_slot = state.selected * cap + (state.sp & cap_mask);
                         let r2_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
                         let r1 = state.vals[r1_slot];
@@ -2189,7 +2201,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         if state.sp >= cap {
                             state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         jit_storage_sub(state.storage_ref, state.selected);
                     } else if bm != 0 {
                         lj::stack_sub(state.selected_ref);
@@ -2200,13 +2212,13 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             }
             OP_MUL => {
                 if stackok {
-                    if is_queue {
+                    if kind == KIND_QUEUE {
                         if bm != 0 {
                             lj::queue_mul(state.selected_ref);
                         } else {
                             lj::queue_mul_raw(state.selected_ref);
                         }
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let r1_slot = state.selected * cap + (state.sp & cap_mask);
                         let r2_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
                         let r1 = state.vals[r1_slot];
@@ -2220,7 +2232,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         if state.sp >= cap {
                             state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         jit_storage_mul(state.storage_ref, state.selected);
                     } else if bm != 0 {
                         lj::stack_mul(state.selected_ref);
@@ -2231,13 +2243,13 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             }
             OP_DIV => {
                 if stackok {
-                    if is_queue {
+                    if kind == KIND_QUEUE {
                         if bm != 0 {
                             lj::queue_div(state.selected_ref);
                         } else {
                             lj::queue_div_raw(state.selected_ref);
                         }
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let r1_slot = state.selected * cap + (state.sp & cap_mask);
                         let r2_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
                         let r1 = state.vals[r1_slot];
@@ -2251,7 +2263,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         if state.sp >= cap {
                             state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         jit_storage_div(state.storage_ref, state.selected);
                     } else if bm != 0 {
                         lj::stack_div(state.selected_ref);
@@ -2262,13 +2274,13 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             }
             OP_MOD => {
                 if stackok {
-                    if is_queue {
+                    if kind == KIND_QUEUE {
                         if bm != 0 {
                             lj::queue_mod(state.selected_ref);
                         } else {
                             lj::queue_mod_raw(state.selected_ref);
                         }
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let r1_slot = state.selected * cap + (state.sp & cap_mask);
                         let r2_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
                         let r1 = state.vals[r1_slot];
@@ -2282,7 +2294,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         if state.sp >= cap {
                             state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         jit_storage_mod(state.storage_ref, state.selected);
                     } else if bm != 0 {
                         lj::stack_mod(state.selected_ref);
@@ -2297,14 +2309,14 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                     // pop helper lowers in value position; a discarded
                     // statement-position `inline_int` call has no lowering and
                     // aborts the trace. Mirrors OP_POPNUM's pop shape.
-                    if is_queue {
+                    if kind == KIND_QUEUE {
                         let _popped = lj::queue_pop(state.selected_ref);
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let top_slot = state.selected * cap + (state.sp & cap_mask);
                         if state.sp >= cap {
                             state.vals[top_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         let _popped = lj::pop_base_known_nonempty(state.selected_ref);
                     } else {
                         let _popped = lj::stack_pop(state.selected_ref);
@@ -2319,9 +2331,9 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 } else {
                     jit_tag_val_raw(value)
                 };
-                if is_queue {
+                if kind == KIND_QUEUE {
                     lj::queue_push(state.selected_ref, v);
-                } else if state.selected == VAL_PORT {
+                } else if kind == KIND_PORT {
                     // linkedlist.py `Port.push` also records
                     // `last_push`, and linkedlist.py `Port.dup`
                     // pushes that instead of the head value. `selected_ref`
@@ -2333,7 +2345,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                     // `pop`, `swap`, `_get_2_values` and `_put_value` are
                     // the shared `LinkedList` implementations.
                     jit_storage_push(state.storage_ref, state.selected, v);
-                } else if state.selected < bands {
+                } else if kind == KIND_BAND {
                     // `sp` is the depth after the push, so the new word takes
                     // the slot of height `sp - 1`.
                     let free_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
@@ -2354,11 +2366,11 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             }
             OP_DUP => {
                 if stackok {
-                    if is_queue {
+                    if kind == KIND_QUEUE {
                         lj::queue_dup(state.selected_ref);
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         jit_storage_dup(state.storage_ref, state.selected);
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let src_slot = state.selected * cap + ((state.sp - 2) & cap_mask);
                         let free_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
                         let top = state.vals[src_slot];
@@ -2376,15 +2388,15 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             }
             OP_SWAP => {
                 if stackok {
-                    if is_queue {
+                    if kind == KIND_QUEUE {
                         lj::queue_swap(state.selected_ref);
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let top_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
                         let second_slot = state.selected * cap + ((state.sp - 2) & cap_mask);
                         let top = state.vals[top_slot];
                         state.vals[top_slot] = state.vals[second_slot];
                         state.vals[second_slot] = top;
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         lj::swap_base_known_two(state.selected_ref);
                     } else {
                         lj::stack_swap(state.selected_ref);
@@ -2405,10 +2417,23 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 // holds the top of it — so the count lives in `depths`, and the
                 // selected pool's copy lives in `stacksize`. Park the outgoing
                 // pool's before reading the incoming pool's back.
-                if state.selected < bands {
+                if kind == KIND_BAND {
                     state.depths[state.selected] = state.stacksize;
                 }
                 state.selected = value;
+                // `value` is a green-pc operand, so this class is a Const.
+                // Written only here (and at init), matching rpaheui's
+                // `is_queue = value == VAL_QUEUE` inside OP_SEL.
+                let next_kind = if value == VAL_QUEUE {
+                    KIND_QUEUE
+                } else if value == VAL_PORT {
+                    KIND_PORT
+                } else if value < bands {
+                    KIND_BAND
+                } else {
+                    KIND_STACK
+                };
+                state.kind = next_kind;
                 // `jit_sel_get_ref(state.storage_ref, …)` indexes
                 // `pools[selected]`; the `pool_arrays` recogniser lowers it to
                 // `getarrayitem_gc_r` on the `storage_ref` base, so the loaded
@@ -2417,7 +2442,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 state.selected_ref = jit_sel_get_ref(state.storage_ref, state.selected);
                 // `depths` is authoritative only where a band exists; every
                 // other pool keeps its whole count in its chain's `.size`.
-                if state.selected < bands {
+                if next_kind == KIND_BAND {
                     state.stacksize = state.depths[state.selected];
                 } else {
                     state.stacksize = state.selected_ref.size as i64;
@@ -2428,16 +2453,16 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 if stackok {
                     // The moved word, taken off whichever tier holds the
                     // source pool's top.
-                    let moved = if is_queue {
+                    let moved = if kind == KIND_QUEUE {
                         jit_win_store(lj::queue_pop(state.selected_ref))
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let top_slot = state.selected * cap + (state.sp & cap_mask);
                         let word = state.vals[top_slot];
                         if state.sp >= cap {
                             state.vals[top_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
                         word
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         jit_win_store(lj::pop_base_known_nonempty(state.selected_ref))
                     } else {
                         jit_win_store(lj::stack_pop(state.selected_ref))
@@ -2487,13 +2512,13 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             }
             OP_CMP => {
                 if stackok {
-                    if is_queue {
+                    if kind == KIND_QUEUE {
                         if bm != 0 {
                             lj::queue_cmp(state.selected_ref);
                         } else {
                             lj::queue_cmp_raw(state.selected_ref);
                         }
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let r1_slot = state.selected * cap + (state.sp & cap_mask);
                         let r2_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
                         let r1 = state.vals[r1_slot];
@@ -2507,7 +2532,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         if state.sp >= cap {
                             state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         jit_storage_cmp(state.storage_ref, state.selected);
                     } else if bm != 0 {
                         lj::stack_cmp(state.selected_ref);
@@ -2519,17 +2544,17 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             // Branch ops handled by dispatch-level if-chain above.
             OP_POPNUM => {
                 if stackok {
-                    if is_queue {
+                    if kind == KIND_QUEUE {
                         let r = lj::queue_pop(state.selected_ref);
                         aheui_io::output_write_number(&r);
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let top_slot = state.selected * cap + (state.sp & cap_mask);
                         let word = state.vals[top_slot];
                         if state.sp >= cap {
                             state.vals[top_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
                         jit_write_number(word);
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         let r = lj::pop_base_known_nonempty(state.selected_ref);
                         aheui_io::output_write_number(&r);
                     } else {
@@ -2540,17 +2565,17 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             }
             OP_POPCHAR => {
                 if stackok {
-                    if is_queue {
+                    if kind == KIND_QUEUE {
                         let r = lj::queue_pop(state.selected_ref);
                         aheui_io::output_write_utf8(&r);
-                    } else if state.selected < bands {
+                    } else if kind == KIND_BAND {
                         let top_slot = state.selected * cap + (state.sp & cap_mask);
                         let word = state.vals[top_slot];
                         if state.sp >= cap {
                             state.vals[top_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
                         jit_write_utf8(word);
-                    } else if state.selected == VAL_PORT {
+                    } else if kind == KIND_PORT {
                         let r = lj::pop_base_known_nonempty(state.selected_ref);
                         aheui_io::output_write_utf8(&r);
                     } else {
@@ -2567,11 +2592,11 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 } else {
                     jit_tag_val_raw(num)
                 };
-                if is_queue {
+                if kind == KIND_QUEUE {
                     lj::queue_push(state.selected_ref, v);
-                } else if state.selected == VAL_PORT {
+                } else if kind == KIND_PORT {
                     jit_storage_push(state.storage_ref, state.selected, v);
-                } else if state.selected < bands {
+                } else if kind == KIND_BAND {
                     let free_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
                     if state.sp > cap {
                         lj::stack_push(state.selected_ref, jit_tag_val_raw(state.vals[free_slot]));
@@ -2594,11 +2619,11 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 } else {
                     jit_tag_val_raw(ch)
                 };
-                if is_queue {
+                if kind == KIND_QUEUE {
                     lj::queue_push(state.selected_ref, v);
-                } else if state.selected == VAL_PORT {
+                } else if kind == KIND_PORT {
                     jit_storage_push(state.storage_ref, state.selected, v);
-                } else if state.selected < bands {
+                } else if kind == KIND_BAND {
                     let free_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
                     if state.sp > cap {
                         lj::stack_push(state.selected_ref, jit_tag_val_raw(state.vals[free_slot]));
@@ -2634,14 +2659,12 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         driver.meta_interp().staticdata.profiler.snapshot(),
     );
 
-    // The armed count for the same reason `walk_band_values` takes it: a pool
-    // at or above it holds every word in its chain, and its band slots are
-    // whatever an earlier arming left there.
-    let bands = jit_band_count() as usize;
+    // A banded pool's top word lives in `vals`; every other pool keeps its
+    // whole count in the chain, which `selected_dispatch` pops.
     let cap = cap_selected();
     let cap_mask = cap - 1;
     let selected = state.selected;
-    if selected != VAL_QUEUE && selected != VAL_PORT && selected < bands {
+    if state.kind == KIND_BAND {
         if state.stacksize > 0 {
             let depth = state.stacksize as usize;
             aheui_runtime::value::val_from_raw_i64(
