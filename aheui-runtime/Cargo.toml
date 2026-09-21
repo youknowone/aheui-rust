@@ -5,7 +5,7 @@ edition = "2024"
 
 [features]
 default = ["malachite-bigint"]
-jit = ["dep:majit-ir", "dep:majit-metainterp", "dep:linkme"]
+jit = ["dep:majit-ir", "dep:majit-metainterp", "dep:linkme", "dep:ctor"]
 # Set by the three backend features; means a big-integer backend is selected. Nothing enables it directly.
 bigint-backend = []
 num-bigint = ["dep:num-bigint", "dep:num-traits", "bigint-backend"]
@@ -15,6 +15,7 @@ runtime-rbigint = ["dep:majit-rlib", "bigint-backend"]
 [dependencies]
 ahsembler = { path = "../ahsembler" }
 linkme = { version = "0.3", optional = true }
+ctor = { version = "1", optional = true }
 majit-ir = { workspace = true, optional = true }
 majit-macros = { workspace = true }
 majit-metainterp = { workspace = true, optional = true }
