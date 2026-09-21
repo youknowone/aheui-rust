@@ -54,12 +54,15 @@ pub fn stack_ensure_buf(stack: usize) {
     },
 )]
 pub fn stack_push(stack: usize, value: Val) {
-    if stack.cap == 0u32 {
-        stack_ensure_buf(stack);
-    }
     let size = stack.size;
-    if size == 65536u32 {
-        stack_overflow(stack);
+    // `cap` is 0 (no buffer) or 65536. Equal to `size` on the first push
+    // and when the buffer is full, so one comparison covers both paths.
+    if size == stack.cap {
+        if stack.cap == 0u32 {
+            stack_ensure_buf(stack);
+        } else {
+            stack_overflow(stack);
+        }
     }
     stack.buf[size] = value;
     stack.size = size + 1u32;
@@ -370,12 +373,13 @@ pub fn stack_mod(stack: usize) {
     },
 )]
 pub fn stack_dup(stack: usize) {
-    if stack.cap == 0u32 {
-        stack_ensure_buf(stack);
-    }
     let size = stack.size;
-    if size == 65536u32 {
-        stack_overflow(stack);
+    if size == stack.cap {
+        if stack.cap == 0u32 {
+            stack_ensure_buf(stack);
+        } else {
+            stack_overflow(stack);
+        }
     }
     let top_val = stack.buf[size - 1u32];
     stack.buf[size] = top_val;
