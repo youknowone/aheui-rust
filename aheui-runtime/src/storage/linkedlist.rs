@@ -166,9 +166,27 @@ pub trait LinkedList {
     }
 }
 
+/// Power-of-two stack capacity, same bound as the AOT `MAX_STACK` and the
+/// queue ring. First use allocates; unused stacks stay a null `buf`.
+pub const STACK_CAP: u32 = 65536;
+
+fn alloc_val_buf(cap: usize) -> *mut Val {
+    let layout = std::alloc::Layout::array::<Val>(cap).expect("storage buf layout");
+    let ptr = unsafe { std::alloc::alloc(layout) as *mut Val };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    ptr
+}
+
+/// LIFO storage. Values live in a buffer allocated on first push, matching
+/// the AOT compiler's per-stack array rather than a node chain.
+/// `base.size` is the JIT-visible depth; `base.head` is unused.
 #[repr(C)]
 pub struct Stack {
     pub base: ListBase,
+    pub buf: *mut Val,
+    pub cap: u32,
 }
 
 impl Default for Stack {
@@ -177,10 +195,46 @@ impl Default for Stack {
     }
 }
 
+impl Drop for Stack {
+    fn drop(&mut self) {
+        if !self.buf.is_null() && self.cap > 0 {
+            let layout =
+                std::alloc::Layout::array::<Val>(self.cap as usize).expect("storage buf layout");
+            unsafe { std::alloc::dealloc(self.buf as *mut u8, layout) };
+            self.buf = std::ptr::null_mut();
+            self.cap = 0;
+        }
+    }
+}
+
 impl Stack {
     pub fn new() -> Self {
         Stack {
             base: ListBase::new(),
+            buf: std::ptr::null_mut(),
+            cap: 0,
+        }
+    }
+
+    pub fn ensure_buf(&mut self) {
+        if self.cap != 0 {
+            return;
+        }
+        self.buf = alloc_val_buf(STACK_CAP as usize);
+        self.cap = STACK_CAP;
+    }
+
+    fn slot(&self, index: u32) -> *mut Val {
+        unsafe { self.buf.add(index as usize) }
+    }
+
+    pub fn iter_values(&self) -> impl Iterator<Item = Val> + '_ {
+        (0..self.base.size).map(|i| unsafe { *self.slot(i) })
+    }
+
+    pub fn walk_values_mut(&mut self, visit: &mut dyn FnMut(&mut Val)) {
+        for i in 0..self.base.size {
+            visit(unsafe { &mut *self.slot(i) });
         }
     }
 }
@@ -193,27 +247,47 @@ impl LinkedList for Stack {
         &mut self.base
     }
 
+    fn pop(&mut self) -> Val {
+        assert!(self.base.size > 0, "pop from empty stack");
+        self.base.size -= 1;
+        unsafe { *self.slot(self.base.size) }
+    }
+
+    fn swap(&mut self) {
+        assert!(self.base.size >= 2, "swap on <2 elements");
+        unsafe {
+            let a = self.slot(self.base.size - 1);
+            let b = self.slot(self.base.size - 2);
+            let tmp = *a;
+            *a = *b;
+            *b = tmp;
+        }
+    }
+
     fn push(&mut self, value: Val) {
+        self.ensure_buf();
+        assert!(self.base.size < STACK_CAP, "stack overflow");
         let rooted = value;
         let mut root = rooted;
         with_bigint_transient_root(&mut root, || {
-            let node = alloc_node(rooted, self.base.head);
-            self.base.head = node;
+            unsafe {
+                *self.slot(self.base.size) = rooted;
+            }
             self.base.size += 1;
             maybe_collect_bigints();
         });
     }
 
     fn dup(&mut self) {
-        assert!(!self.base.head.is_null(), "dup on empty stack");
-        let top = unsafe { (*self.base.head).value };
+        assert!(self.base.size > 0, "dup on empty stack");
+        let top = unsafe { *self.slot(self.base.size - 1) };
         self.push(top);
     }
 
     fn _get_2_values(&mut self) -> (Val, Val) {
         let r1 = self.pop();
-        assert!(!self.base.head.is_null(), "_get_2_values on <2 elements");
-        let r2 = unsafe { (*self.base.head).value };
+        assert!(self.base.size > 0, "_get_2_values on <2 elements");
+        let r2 = unsafe { *self.slot(self.base.size - 1) };
         (r1, r2)
     }
 
@@ -222,17 +296,27 @@ impl LinkedList for Stack {
         let mut root = rooted;
         with_bigint_transient_root(&mut root, || {
             unsafe {
-                (*self.base.head).value = rooted;
+                *self.slot(self.base.size - 1) = rooted;
             }
             maybe_collect_bigints();
         });
     }
 }
 
+/// Power-of-two ring capacity. Large enough that aheui.aheui guests stay
+/// inside it, so the JIT can treat the mask as a constant and never grow.
+pub const QUEUE_CAP: u32 = 65536;
+pub const QUEUE_MASK: u32 = QUEUE_CAP - 1;
+
+/// FIFO storage. Values live in a fixed ring, matching the AOT compiler's
+/// `VecDeque<Int>` rather than a sentinel-linked node chain.
+/// `base.size` is the JIT-visible depth; `base.head` is unused.
 #[repr(C)]
 pub struct Queue {
     pub base: ListBase,
-    pub tail: *mut Node,
+    pub buf: *mut Val,
+    pub cap: u32,
+    pub front: u32,
 }
 
 impl Default for Queue {
@@ -241,15 +325,39 @@ impl Default for Queue {
     }
 }
 
+impl Drop for Queue {
+    fn drop(&mut self) {
+        if !self.buf.is_null() && self.cap > 0 {
+            let layout = std::alloc::Layout::array::<Val>(self.cap as usize).expect("queue layout");
+            unsafe { std::alloc::dealloc(self.buf as *mut u8, layout) };
+            self.buf = std::ptr::null_mut();
+            self.cap = 0;
+        }
+    }
+}
+
 impl Queue {
     pub fn new() -> Self {
-        let sentinel = alloc_node(val_from_i32(0), std::ptr::null_mut());
         Queue {
-            base: ListBase {
-                head: sentinel,
-                size: 0,
-            },
-            tail: sentinel,
+            base: ListBase::new(),
+            buf: alloc_val_buf(QUEUE_CAP as usize),
+            cap: QUEUE_CAP,
+            front: 0,
+        }
+    }
+
+    fn slot(&self, offset: u32) -> *mut Val {
+        let idx = (self.front.wrapping_add(offset)) & QUEUE_MASK;
+        unsafe { self.buf.add(idx as usize) }
+    }
+
+    pub fn iter_values(&self) -> impl Iterator<Item = Val> + '_ {
+        (0..self.base.size).map(|offset| unsafe { *self.slot(offset) })
+    }
+
+    pub fn walk_values_mut(&mut self, visit: &mut dyn FnMut(&mut Val)) {
+        for offset in 0..self.base.size {
+            visit(unsafe { &mut *self.slot(offset) });
         }
     }
 }
@@ -262,35 +370,41 @@ impl LinkedList for Queue {
         &mut self.base
     }
 
+    fn pop(&mut self) -> Val {
+        assert!(self.base.size > 0, "pop from empty queue");
+        let value = unsafe { *self.slot(0) };
+        self.front = (self.front + 1) & QUEUE_MASK;
+        self.base.size -= 1;
+        value
+    }
+
+    fn swap(&mut self) {
+        assert!(self.base.size >= 2, "swap on <2 elements");
+        unsafe {
+            let a = self.slot(0);
+            let b = self.slot(1);
+            let tmp = *a;
+            *a = *b;
+            *b = tmp;
+        }
+    }
+
     fn push(&mut self, value: Val) {
-        let rooted = value;
-        let mut root = rooted;
-        with_bigint_transient_root(&mut root, || {
-            let tail = self.tail;
-            unsafe {
-                (*tail).value = rooted;
-            }
-            // Use the new sentinel's temporary `next` field as an explicit keep
-            // root for the old tail. If allocation collects, this is rewritten to
-            // the forwarded tail before `alloc_node` returns.
-            let new = alloc_node(val_from_i32(0), tail);
-            let tail = unsafe { (*new).next };
-            unsafe {
-                (*new).next = std::ptr::null_mut();
-                (*tail).next = new;
-            }
-            self.tail = new;
-            self.base.size += 1;
-            maybe_collect_bigints();
-        });
+        assert!(self.base.size < QUEUE_CAP, "queue overflow");
+        unsafe {
+            *self.slot(self.base.size) = value;
+        }
+        self.base.size += 1;
     }
 
     fn dup(&mut self) {
-        let head = self.base.head;
-        assert!(!head.is_null(), "dup on empty queue");
-        let head_value = unsafe { (*head).value };
-        let node = alloc_node(head_value, head);
-        self.base.head = node;
+        assert!(self.base.size > 0, "dup on empty queue");
+        assert!(self.base.size < QUEUE_CAP, "queue overflow");
+        let front = unsafe { *self.slot(0) };
+        self.front = (self.front + QUEUE_CAP - 1) & QUEUE_MASK;
+        unsafe {
+            *self.slot(0) = front;
+        }
         self.base.size += 1;
     }
 

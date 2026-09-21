@@ -12,6 +12,11 @@ use crate::aheui::{STORAGE_COUNT, VAL_PORT, VAL_QUEUE};
 use crate::value::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+fn val_bits(value: Val) -> u64 {
+    // `Val` is one machine word in both backends.
+    unsafe { std::mem::transmute_copy(&value) }
+}
+
 // Legacy headerless Node collector. Unlike rpaheui's ordinary GC Nodes,
 // this owns a separate heap and forwarding bitmap. Replacing it with majit's
 // typed GC also requires rooting pointer-bearing Val words across JIT resume.
@@ -344,21 +349,20 @@ impl Nursery {
     /// copying.
     ///
     /// Root set:
-    /// - every `pools[*].head` chain registered through [`set_gc_roots`],
-    /// - `queue.tail`, because the queue sentinel may be reachable only from
-    ///   the tail field,
-    /// - `port.head`,
+    /// - `port.head` (stacks and the queue store values in buffers),
     /// - the allocating call's `&mut next`, which may still be register-held
     ///   before the caller stores the new head, and
     /// - every slot reported by [`NODE_ROOT_WALK_HOOK`] for JIT-held node
     ///   references.
     ///
+    /// The queue is a value ring, not a node chain; its words are walked as
+    /// bigint roots, not as nursery nodes.
+    ///
     /// Soundness contract: at can-collect calls, `SAVE_GCREF_REGS` spills all
     /// JIT-held `Ref`s to `jf_gcmap`-marked jitframe slots, and the hook walks
     /// those slots before from-space is released. Interpreter helpers never
     /// hold a node pointer across allocation except for the forwarded `next`
-    /// root passed here and `Queue::push`'s tail, which is passed through
-    /// allocation as an explicit keep root because collection may move it.
+    /// root passed here.
     #[cold]
     fn collect(&mut self, keep: &mut *mut linkedlist::Node) {
         let storage_addr = GC_ROOTS.load(Ordering::Relaxed);
@@ -704,10 +708,10 @@ pub fn walk_bigint_root_values(visit: &mut dyn FnMut(&mut Val)) {
         let storage = unsafe { &mut *(storage_addr as *mut Storage) };
         for i in 0..STORAGE_COUNT {
             if i != VAL_QUEUE && i != VAL_PORT {
-                walk_node_chain(storage.stacks[i].base.head, visit);
+                storage.stacks[i].walk_values_mut(visit);
             }
         }
-        walk_node_chain(storage.queue.base.head, visit);
+        storage.queue.walk_values_mut(visit);
         walk_node_chain(storage.port.base.head, visit);
         visit(&mut storage.port.last_push);
     }
@@ -738,10 +742,7 @@ pub fn walk_bigint_root_values(visit: &mut dyn FnMut(&mut Val)) {
 /// where every live value sits in a committed node. Two things are outside
 /// that set and are the caller's job:
 ///
-/// * the operands of the op that overflowed, which it has already popped;
-/// * the queue's sentinel node, whose value is walked here and so must have
-///   been built raw in mode 0 — it is never read, but promoting a tagged word
-///   a second time would double it.
+/// * the operands of the op that overflowed, which it has already popped.
 ///
 /// Returns whether a storage was registered. `false` means nothing was
 /// converted, and the caller must not treat the flip as done: with no storage
@@ -988,13 +989,6 @@ impl Storage {
     /// Walk the owners, not `pools`: that lookup array contains self-pointers
     /// which must be refreshed after a Rust move.
     fn walk_node_roots(&mut self, visit: &mut dyn FnMut(*mut *mut Node)) {
-        for i in 0..STORAGE_COUNT {
-            if i != VAL_QUEUE && i != VAL_PORT {
-                visit(std::ptr::addr_of_mut!(self.stacks[i].base.head));
-            }
-        }
-        visit(std::ptr::addr_of_mut!(self.queue.base.head));
-        visit(std::ptr::addr_of_mut!(self.queue.tail));
         visit(std::ptr::addr_of_mut!(self.port.base.head));
     }
 
@@ -1030,25 +1024,37 @@ impl Storage {
         self.pools[VAL_PORT] = &mut self.port.base as *mut ListBase;
     }
 
-    /// Walk every storage's node chain and compare its length with the
-    /// recorded `size`, returning a description of the first storage that
-    /// disagrees.
+    /// Walk every storage and compare its recorded `size` with the live
+    /// contents, returning a description of the first storage that disagrees.
     ///
-    /// `linkedlist.py` keeps the queue exactly one node longer than
-    /// `size`: `__init__` seeds a dummy `tail` node and `push` appends a fresh
-    /// one, so `size` counts real elements and the chain ends at `tail`.
-    /// Stacks and the port hold exactly `size` nodes.
+    /// Stacks and the port hold exactly `size` nodes. The queue is a ring
+    /// whose length is `size`.
     ///
     /// The walk is bounded by the expected length, so a chain that loops back
     /// on itself is reported rather than followed forever.
     pub fn check_chains(&self) -> Option<String> {
         for i in 0..STORAGE_COUNT {
+            if i == VAL_QUEUE {
+                let size = self.queue.base.size as usize;
+                let walked = self.queue.iter_values().count();
+                if walked != size {
+                    return Some(format!("storage[{i}] queue length {walked} != size {size}"));
+                }
+                continue;
+            }
+            if i != VAL_PORT {
+                let size = self.stacks[i].base.size as usize;
+                let walked = self.stacks[i].iter_values().count();
+                if walked != size {
+                    return Some(format!("storage[{i}] stack length {walked} != size {size}"));
+                }
+                continue;
+            }
             let list = self.dispatch(i);
             let size = list.size();
-            let expected = if i == VAL_QUEUE { size + 1 } else { size };
+            let expected = size;
             let mut node = list.head();
             let mut walked = 0usize;
-            let mut last = std::ptr::null_mut();
             while !node.is_null() {
                 walked += 1;
                 if walked > expected {
@@ -1056,18 +1062,11 @@ impl Storage {
                         "storage[{i}] chain longer than size (size={size} expected={expected})"
                     ));
                 }
-                last = node;
                 node = unsafe { (*node).next };
             }
             if walked != expected {
                 return Some(format!(
                     "storage[{i}] chain length {walked} != expected {expected} (size={size})"
-                ));
-            }
-            if i == VAL_QUEUE && last != self.queue.tail {
-                return Some(format!(
-                    "queue chain ends at {:?}, but tail is {:?} (size={size})",
-                    last, self.queue.tail
                 ));
             }
         }
@@ -1091,20 +1090,26 @@ impl Storage {
                 hash = hash.wrapping_mul(0x1000_0000_01b3);
             };
             mix(list.size() as u64);
-            let mut node = list.head();
-            // Digest only the live prefix. Nodes past `size` are stale tail
-            // left over from a pop whose `head` store the JIT has not yet
-            // committed; the collector is free to reuse them, so including
-            // them would report a change that is not observable.
-            let mut budget = if i == VAL_QUEUE {
-                list.size() + 1
+            if i == VAL_QUEUE {
+                for value in self.queue.iter_values() {
+                    mix(val_bits(value));
+                }
+            } else if i != VAL_PORT {
+                for value in self.stacks[i].iter_values() {
+                    mix(val_bits(value));
+                }
             } else {
-                list.size()
-            };
-            while !node.is_null() && budget > 0 {
-                mix(unsafe { *(node as *const u64) });
-                node = unsafe { (*node).next };
-                budget -= 1;
+                let mut node = list.head();
+                // Digest only the live prefix. Nodes past `size` are stale tail
+                // left over from a pop whose `head` store the JIT has not yet
+                // committed; the collector is free to reuse them, so including
+                // them would report a change that is not observable.
+                let mut budget = list.size();
+                while !node.is_null() && budget > 0 {
+                    mix(unsafe { *(node as *const u64) });
+                    node = unsafe { (*node).next };
+                    budget -= 1;
+                }
             }
             hash
         })
@@ -1114,8 +1119,14 @@ impl Storage {
     /// range [`Self::chain_digest`] hashes, so a digest mismatch can be
     /// resolved to the exact index that changed.
     pub fn chain_values(&self, idx: usize) -> Vec<u64> {
+        if idx == VAL_QUEUE {
+            return self.queue.iter_values().map(val_bits).collect();
+        }
+        if idx != VAL_PORT {
+            return self.stacks[idx].iter_values().map(val_bits).collect();
+        }
         let list = self.dispatch(idx);
-        let mut budget = list.size() + usize::from(idx == VAL_QUEUE);
+        let mut budget = list.size();
         let mut node = list.head();
         let mut out = Vec::with_capacity(budget);
         while !node.is_null() && budget > 0 {
@@ -1282,18 +1293,17 @@ mod tests {
         let mut storage = Storage::new();
         // Deliberately discard the lookup aliases: the storage fields own roots.
         storage.pools.fill(std::ptr::null_mut());
-        let sentinel = storage.queue.tail;
+        let marker = 0x10 as *mut Node;
         let mut slots = Vec::new();
         storage.walk_node_roots(&mut |slot| {
             assert!(!slots.contains(&slot), "a root slot was visited twice");
             slots.push(slot);
-            unsafe { *slot = sentinel };
+            unsafe { *slot = marker };
         });
-        assert_eq!(slots.len(), STORAGE_COUNT + 1);
-        for i in 0..STORAGE_COUNT {
-            assert_eq!(storage.dispatch(i).head(), sentinel);
-        }
-        assert_eq!(storage.queue.tail, sentinel);
+        // Only the port still holds a node chain. Stacks and the queue
+        // store values in buffers.
+        assert_eq!(slots.len(), 1);
+        assert_eq!(storage.port.base.head, marker);
         // These two unused Stack instances are not the queue and port owners.
         assert!(storage.stacks[VAL_QUEUE].base.head.is_null());
         assert!(storage.stacks[VAL_PORT].base.head.is_null());
@@ -1470,45 +1480,21 @@ mod tests {
     }
 
     #[test]
-    fn test_copying_collect_preserves_deep_stack_and_queue_chains() {
-        let _guard = NurseryTestGuard::new();
-
+    fn test_unused_stack_has_no_buffer_until_first_push() {
+        let _lock = super::nursery_test_lock();
         let mut storage = Storage::new();
-        storage.refresh_pools();
-        set_gc_roots(&mut storage as *mut Storage);
-
         let stack_idx = (0..STORAGE_COUNT)
             .find(|&idx| idx != VAL_QUEUE && idx != VAL_PORT)
             .unwrap();
-        const STACK_VALUES: i32 = 300_000;
-        const QUEUE_VALUES: i32 = 270_000;
+        assert!(storage.stack(stack_idx).buf.is_null());
+        assert_eq!(storage.stack(stack_idx).cap, 0);
 
+        const STACK_VALUES: i32 = 1_000;
         for value in 0..STACK_VALUES {
             storage.stack_mut(stack_idx).push(val_from_i32(value));
         }
-        assert!(
-            COPYING_COLLECT_COUNT_FOR_TESTS.load(Ordering::Relaxed) > 0,
-            "stack pushes did not trigger copying collection"
-        );
-        assert_chain_in_current_chunks(
-            storage.stack(stack_idx).base.head,
-            STACK_VALUES as usize,
-            "stack",
-        );
-
-        for value in 0..QUEUE_VALUES {
-            storage.queue_mut().push(val_from_i32(value));
-        }
-        assert!(
-            COPYING_COLLECT_COUNT_FOR_TESTS.load(Ordering::Relaxed) > 1,
-            "queue pushes did not trigger copying collection"
-        );
-        assert_chain_in_current_chunks(
-            storage.queue().base.head,
-            QUEUE_VALUES as usize + 1,
-            "queue",
-        );
-
+        assert!(!storage.stack(stack_idx).buf.is_null());
+        assert_eq!(storage.stack(stack_idx).cap, linkedlist::STACK_CAP);
         assert_eq!(storage.stack(stack_idx).__len__(), STACK_VALUES as usize);
         for expected in (0..STACK_VALUES).rev() {
             assert_eq!(
@@ -1518,11 +1504,14 @@ mod tests {
         }
         assert_eq!(storage.stack(stack_idx).__len__(), 0);
 
+        const QUEUE_VALUES: i32 = 1_000;
+        for value in 0..QUEUE_VALUES {
+            storage.queue_mut().push(val_from_i32(value));
+        }
         assert_eq!(storage.queue().__len__(), QUEUE_VALUES as usize);
         for expected in 0..QUEUE_VALUES {
             assert_eq!(val_to_i64(&storage.queue_mut().pop()), expected as i64);
         }
         assert_eq!(storage.queue().__len__(), 0);
-        assert_chain_in_current_chunks(storage.queue().base.head, 1, "queue sentinel");
     }
 }

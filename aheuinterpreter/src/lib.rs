@@ -1039,23 +1039,30 @@ impl AheuiState {
             .unwrap_or(64);
         let mut dump = String::new();
         for i in 0..STORAGE_COUNT {
-            let mut p = self.storage.dispatch(i).head() as *const u8;
             let mut vals: Vec<i64> = Vec::new();
-            while !p.is_null() && vals.len() < limit {
-                let raw = unsafe { *(p as *const i64) };
-                // bigint Val: small = (v<<1)|1; smallint Val: raw == v.
-                vals.push(if raw & 1 != 0 { raw >> 1 } else { raw });
-                p = unsafe { *(p.add(8) as *const *const u8) };
+            if i == VAL_QUEUE {
+                for raw_val in self.storage.queue.iter_values() {
+                    if vals.len() >= limit {
+                        break;
+                    }
+                    let raw = unsafe { std::mem::transmute_copy::<_, i64>(&raw_val) };
+                    vals.push(if raw & 1 != 0 { raw >> 1 } else { raw });
+                }
+            } else {
+                let mut p = self.storage.dispatch(i).head() as *const u8;
+                while !p.is_null() && vals.len() < limit {
+                    let raw = unsafe { *(p as *const i64) };
+                    // bigint Val: small = (v<<1)|1; smallint Val: raw == v.
+                    vals.push(if raw & 1 != 0 { raw >> 1 } else { raw });
+                    p = unsafe { *(p.add(8) as *const *const u8) };
+                }
             }
             dump.push_str(&format!(
                 " stack[{i}](size={}){vals:?}",
                 self.storage.len_at(i)
             ));
         }
-        dump.push_str(&format!(
-            " queue.tail={:?} port.head={:?}",
-            self.storage.queue.tail, self.storage.port.base.head,
-        ));
+        dump.push_str(&format!(" port.head={:?}", self.storage.port.base.head,));
         dump
     }
 
@@ -1396,6 +1403,30 @@ extern "C" fn jit_storage_dup(pool_ptr: usize, target: usize) {
     let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
     storage.dispatch_mut(target).dup();
 }
+extern "C" fn jit_storage_add(pool_ptr: usize, target: usize) {
+    let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
+    storage.dispatch_mut(target).add();
+}
+extern "C" fn jit_storage_sub(pool_ptr: usize, target: usize) {
+    let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
+    storage.dispatch_mut(target).sub();
+}
+extern "C" fn jit_storage_mul(pool_ptr: usize, target: usize) {
+    let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
+    storage.dispatch_mut(target).mul();
+}
+extern "C" fn jit_storage_div(pool_ptr: usize, target: usize) {
+    let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
+    storage.dispatch_mut(target).div();
+}
+extern "C" fn jit_storage_mod(pool_ptr: usize, target: usize) {
+    let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
+    storage.dispatch_mut(target).modulo();
+}
+extern "C" fn jit_storage_cmp(pool_ptr: usize, target: usize) {
+    let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
+    storage.dispatch_mut(target).cmp();
+}
 
 /// OP_SEL helper: return the raw pointer to the selected linked-list as
 /// the new `selected_ref`. `storage[idx]` (aheui.py) is a list
@@ -1591,16 +1622,9 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
         // Declared once, on the type that owns it.  A `Stack`, `Queue` or
         // `Port` access resolves onto `ListBase` and so mints one descriptor
         // for the one word, whichever of the three it was spelled through.
+        // Residual port mutators still invalidate this word; stack/queue
+        // rings no longer walk `Node::next`.
         aheui_runtime::storage::linkedlist::ListBase::head => aheui_runtime::storage::linkedlist::Node,
-        aheui_runtime::storage::linkedlist::Node::next => aheui_runtime::storage::linkedlist::Node,
-        // Declared for the same reason as the `Queue`/`Port` entries in
-        // `int_fields`: the `residual_writes` group below mints this word from
-        // here, and the field's kind comes from whichever producer describes
-        // it. The linked-list helpers declare it a pointer; left undeclared
-        // here it minted as a signed 8-byte integer instead, so a ref-kind
-        // access read a descr that called the field an int — one word with two
-        // descriptions, and a wrong width on a 32-bit pointer target.
-        aheui_runtime::storage::linkedlist::Queue::tail => aheui_runtime::storage::linkedlist::Node,
     },
     // The element count is `u32`, so the field descr is sub-word and
     // `intbounds` can bound a load of it. Without a bound the depth's `+ 1`
@@ -1649,17 +1673,21 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
         Program::get_operand => elidable_int_cannot_raise,
         // Storage access specializes on the selected kind.
         lj::stack_push => inline_void,
+        lj::stack_pop => inline_int,
+        lj::stack_swap => inline_void,
         lj::stack_add => inline_void,
         lj::stack_sub => inline_void,
         lj::stack_mul => inline_void,
         lj::stack_dup => inline_void,
         lj::stack_cmp => inline_void,
         lj::queue_push => inline_void,
+        lj::queue_pop => inline_int,
+        lj::queue_swap => inline_void,
         lj::queue_add => inline_void,
         lj::queue_sub => inline_void,
         lj::queue_mul => inline_void,
-        lj::queue_div => residual_void,
-        lj::queue_mod => residual_void,
+        lj::queue_div => inline_void,
+        lj::queue_mod => inline_void,
         lj::queue_dup => inline_void,
         lj::queue_cmp => inline_void,
         // Named by neither family: their parameter is the base the three
@@ -1684,6 +1712,8 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
         lj::stack_add_raw => inline_void,
         lj::stack_sub_raw => inline_void,
         lj::stack_mul_raw => inline_void,
+        lj::stack_div => residual_void,
+        lj::stack_mod => residual_void,
         lj::stack_div_raw => inline_void,
         lj::stack_mod_raw => inline_void,
         lj::stack_cmp_raw => inline_void,
@@ -1695,6 +1725,12 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
         lj::queue_cmp_raw => inline_void,
         jit_storage_push => residual_void,
         jit_storage_dup => residual_void,
+        jit_storage_add => residual_void,
+        jit_storage_sub => residual_void,
+        jit_storage_mul => residual_void,
+        jit_storage_div => residual_void,
+        jit_storage_mod => residual_void,
+        jit_storage_cmp => residual_void,
         // `storage[idx]` returns the selected list's object reference; the
         // result lands in the ref register bank. Elidable + cannot-raise:
         // `pools` is an immutable array (`_immutable_fields_ = ['pools']`)
@@ -1719,7 +1755,7 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
         val_mod => elidable_int,
         val_from_i32 => elidable_int_cannot_raise,
     },
-    // Residual storage mutators that change `size` or the `head` chain pointer.
+    // Residual storage mutators that change `size` or a storage pointer.
     //
     // A helper whose stores reach the trace needs no entry: the in-trace
     // `setfield_gc` invalidates the matching heapcache entry itself, which
@@ -1732,27 +1768,14 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
     // an extra reload is harmless, a missing invalidation is not.
     residual_writes = {
         selected_ref.size => [
-            lj::queue_push, lj::queue_add, lj::queue_sub,
-            lj::queue_mul, lj::queue_div, lj::queue_mod, lj::queue_dup,
-            lj::queue_cmp,
             jit_storage_push, jit_storage_dup,
+            jit_storage_add, jit_storage_sub, jit_storage_mul,
+            jit_storage_div, jit_storage_mod, jit_storage_cmp,
         ],
         selected_ref.head => [
-            lj::queue_push, lj::queue_add, lj::queue_sub,
-            lj::queue_mul, lj::queue_div, lj::queue_mod, lj::queue_dup,
-            lj::queue_cmp,
             jit_storage_push, jit_storage_dup,
-        ],
-        // `tail` exists only on Queue (the dummy-tail sentinel append target).
-        // An opaque residual push/arith that appends at the tail must invalidate
-        // a cached `queue.tail`, else a following inlined queue op reads the
-        // stale sentinel and appends off the live chain, orphaning nodes
-        // (chainlen < size + 1) until a later pop dereferences a null head.
-        selected_ref.tail @ aheui_runtime::storage::linkedlist::Queue => [
-            lj::queue_push, lj::queue_add, lj::queue_sub,
-            lj::queue_mul, lj::queue_div, lj::queue_mod, lj::queue_dup,
-            lj::queue_cmp,
-            jit_storage_push, jit_storage_dup,
+            jit_storage_add, jit_storage_sub, jit_storage_mul,
+            jit_storage_div, jit_storage_mod, jit_storage_cmp,
         ],
     },
     // rpaheui/aheui/aheui.py: greens=['pc','stackok','is_queue','program'].
@@ -1805,8 +1828,18 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
     // Dual mode: run on raw machine words until one operation overflows one.
     // Ahead of `Storage::new()` below, because the queue builds a sentinel
     // value and the conversion walks it — it has to be written in the mode it
-    // will be read in.
+    // will be read in. The green placeholders are declared after this so they
+    // cannot capture the process default (tagged) before mode 0 is entered.
     aheui_runtime::value::start_in_raw_mode();
+    // Function-scope greens the generated merge/green-key prelude names.
+    // The loop updates these, then `let`s the same values at the portal so
+    // the macro's binding walk and the dispatch `if bm` see one live mode.
+    #[allow(unused_assignments, unused_variables)]
+    let mut stackok = false;
+    #[allow(unused_assignments, unused_variables)]
+    let mut is_queue = false;
+    #[allow(unused_assignments, unused_variables)]
+    let mut bm = jit_bigint_mode();
 
     #[cfg(feature = "jit")]
     let mut driver = {
@@ -1833,10 +1866,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         // 20 still leaves logo's single hot guard as one bridge and cuts
         // aheui.aheui(99bottles/quine.40col) roughly in half. `AHEUI_TRACE_EAGERNESS`
         // and `--jit=trace_eagerness=` still win.
-        driver.set_param(
-            "trace_eagerness",
-            trace_eagerness_override().unwrap_or(20),
-        );
+        driver.set_param("trace_eagerness", trace_eagerness_override().unwrap_or(20));
 
         // Every pass, `unroll` included. Peeling hoists the `stackok` /
         // `is_queue` / capacity guards out of the many short loops a program
@@ -2062,16 +2092,19 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             OP_BRZ => {
                 // The pop is the same for every storage, and the zero test is
                 // one comparison on the popped `Val` either way.
-                let pop_word = if state.selected < bands {
+                let pop_word = if is_queue {
+                    jit_win_store(lj::queue_pop(state.selected_ref))
+                } else if state.selected < bands {
                     let top_slot = state.selected * cap + (state.sp & cap_mask);
                     let word = state.vals[top_slot];
                     if state.sp >= cap {
-                        state.vals[top_slot] =
-                            jit_win_store(lj::pop_base_known_nonempty(state.selected_ref));
+                        state.vals[top_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                     }
                     word
-                } else {
+                } else if state.selected == VAL_PORT {
                     jit_win_store(lj::pop_base_known_nonempty(state.selected_ref))
+                } else {
+                    jit_win_store(lj::stack_pop(state.selected_ref))
                 };
                 // Zero is 0 in raw mode and 1 in tagged mode.
                 let zero_word = if bm != 0 {
@@ -2123,9 +2156,10 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         };
                         state.vals[r2_slot] = __band_word;
                         if state.sp >= cap {
-                            state.vals[r1_slot] =
-                                jit_win_store(lj::pop_base_known_nonempty(state.selected_ref));
+                            state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
+                    } else if state.selected == VAL_PORT {
+                        jit_storage_add(state.storage_ref, state.selected);
                     } else if bm != 0 {
                         lj::stack_add(state.selected_ref);
                     } else {
@@ -2153,9 +2187,10 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         };
                         state.vals[r2_slot] = __band_word;
                         if state.sp >= cap {
-                            state.vals[r1_slot] =
-                                jit_win_store(lj::pop_base_known_nonempty(state.selected_ref));
+                            state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
+                    } else if state.selected == VAL_PORT {
+                        jit_storage_sub(state.storage_ref, state.selected);
                     } else if bm != 0 {
                         lj::stack_sub(state.selected_ref);
                     } else {
@@ -2183,9 +2218,10 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         };
                         state.vals[r2_slot] = __band_word;
                         if state.sp >= cap {
-                            state.vals[r1_slot] =
-                                jit_win_store(lj::pop_base_known_nonempty(state.selected_ref));
+                            state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
+                    } else if state.selected == VAL_PORT {
+                        jit_storage_mul(state.storage_ref, state.selected);
                     } else if bm != 0 {
                         lj::stack_mul(state.selected_ref);
                     } else {
@@ -2213,18 +2249,12 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         };
                         state.vals[r2_slot] = __band_word;
                         if state.sp >= cap {
-                            state.vals[r1_slot] =
-                                jit_win_store(lj::pop_base_known_nonempty(state.selected_ref));
+                            state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
+                    } else if state.selected == VAL_PORT {
+                        jit_storage_div(state.storage_ref, state.selected);
                     } else if bm != 0 {
-                        let top_node = state.selected_ref.head;
-                        let r1 = top_node.value;
-                        let next = top_node.next;
-                        state.selected_ref.head = next;
-                        state.selected_ref.size = state.selected_ref.size - 1u32;
-                        jit_free_node(top_node);
-                        let r2 = next.value;
-                        next.value = val_div(r2, r1);
+                        lj::stack_div(state.selected_ref);
                     } else {
                         lj::stack_div_raw(state.selected_ref);
                     }
@@ -2250,18 +2280,12 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         };
                         state.vals[r2_slot] = __band_word;
                         if state.sp >= cap {
-                            state.vals[r1_slot] =
-                                jit_win_store(lj::pop_base_known_nonempty(state.selected_ref));
+                            state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
+                    } else if state.selected == VAL_PORT {
+                        jit_storage_mod(state.storage_ref, state.selected);
                     } else if bm != 0 {
-                        let top_node = state.selected_ref.head;
-                        let r1 = top_node.value;
-                        let next = top_node.next;
-                        state.selected_ref.head = next;
-                        state.selected_ref.size = state.selected_ref.size - 1u32;
-                        jit_free_node(top_node);
-                        let r2 = next.value;
-                        next.value = val_mod(r2, r1);
+                        lj::stack_mod(state.selected_ref);
                     } else {
                         lj::stack_mod_raw(state.selected_ref);
                     }
@@ -2273,14 +2297,17 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                     // pop helper lowers in value position; a discarded
                     // statement-position `inline_int` call has no lowering and
                     // aborts the trace. Mirrors OP_POPNUM's pop shape.
-                    if state.selected < bands {
+                    if is_queue {
+                        let _popped = lj::queue_pop(state.selected_ref);
+                    } else if state.selected < bands {
                         let top_slot = state.selected * cap + (state.sp & cap_mask);
                         if state.sp >= cap {
-                            state.vals[top_slot] =
-                                jit_win_store(lj::pop_base_known_nonempty(state.selected_ref));
+                            state.vals[top_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
-                    } else {
+                    } else if state.selected == VAL_PORT {
                         let _popped = lj::pop_base_known_nonempty(state.selected_ref);
+                    } else {
+                        let _popped = lj::stack_pop(state.selected_ref);
                     }
                 }
             }
@@ -2349,18 +2376,18 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             }
             OP_SWAP => {
                 if stackok {
-                    // One `swap`, on `LinkedList`, which every storage
-                    // inherits unchanged: `head` is declared once, on the base
-                    // they embed, so there is no per-storage helper to pick
-                    // between.
-                    if state.selected < bands {
+                    if is_queue {
+                        lj::queue_swap(state.selected_ref);
+                    } else if state.selected < bands {
                         let top_slot = state.selected * cap + ((state.sp - 1) & cap_mask);
                         let second_slot = state.selected * cap + ((state.sp - 2) & cap_mask);
                         let top = state.vals[top_slot];
                         state.vals[top_slot] = state.vals[second_slot];
                         state.vals[second_slot] = top;
-                    } else {
+                    } else if state.selected == VAL_PORT {
                         lj::swap_base_known_two(state.selected_ref);
+                    } else {
+                        lj::stack_swap(state.selected_ref);
                     }
                 }
             }
@@ -2401,16 +2428,19 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 if stackok {
                     // The moved word, taken off whichever tier holds the
                     // source pool's top.
-                    let moved = if state.selected < bands {
+                    let moved = if is_queue {
+                        jit_win_store(lj::queue_pop(state.selected_ref))
+                    } else if state.selected < bands {
                         let top_slot = state.selected * cap + (state.sp & cap_mask);
                         let word = state.vals[top_slot];
                         if state.sp >= cap {
-                            state.vals[top_slot] =
-                                jit_win_store(lj::pop_base_known_nonempty(state.selected_ref));
+                            state.vals[top_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
                         word
-                    } else {
+                    } else if state.selected == VAL_PORT {
                         jit_win_store(lj::pop_base_known_nonempty(state.selected_ref))
+                    } else {
+                        jit_win_store(lj::stack_pop(state.selected_ref))
                     };
                     let target = program.get_operand(pc - 1) as usize;
                     if target == VAL_QUEUE {
@@ -2447,16 +2477,8 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                             state.depths[target] = (depth + 1) as i64;
                         }
                     } else {
-                        // Stack: orthodox inline push into pools[target],
-                        // mirroring OP_PUSH into selected_ref.
                         let target_ref = jit_sel_get_ref(state.storage_ref, target);
-                        let old_head = target_ref.head;
-                        let new_node = aheui_runtime::storage::linkedlist::Node {
-                            value: jit_tag_val_raw(moved),
-                            next: old_head,
-                        };
-                        target_ref.head = new_node;
-                        target_ref.size = target_ref.size + 1u32;
+                        lj::stack_push(target_ref, jit_tag_val_raw(moved));
                     }
                     if state.selected == target {
                         state.stacksize += 1;
@@ -2483,9 +2505,10 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         };
                         state.vals[r2_slot] = __band_word;
                         if state.sp >= cap {
-                            state.vals[r1_slot] =
-                                jit_win_store(lj::pop_base_known_nonempty(state.selected_ref));
+                            state.vals[r1_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
+                    } else if state.selected == VAL_PORT {
+                        jit_storage_cmp(state.storage_ref, state.selected);
                     } else if bm != 0 {
                         lj::stack_cmp(state.selected_ref);
                     } else {
@@ -2496,32 +2519,42 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             // Branch ops handled by dispatch-level if-chain above.
             OP_POPNUM => {
                 if stackok {
-                    if state.selected < bands {
+                    if is_queue {
+                        let r = lj::queue_pop(state.selected_ref);
+                        aheui_io::output_write_number(&r);
+                    } else if state.selected < bands {
                         let top_slot = state.selected * cap + (state.sp & cap_mask);
                         let word = state.vals[top_slot];
                         if state.sp >= cap {
-                            state.vals[top_slot] =
-                                jit_win_store(lj::pop_base_known_nonempty(state.selected_ref));
+                            state.vals[top_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
                         jit_write_number(word);
-                    } else {
+                    } else if state.selected == VAL_PORT {
                         let r = lj::pop_base_known_nonempty(state.selected_ref);
+                        aheui_io::output_write_number(&r);
+                    } else {
+                        let r = lj::stack_pop(state.selected_ref);
                         aheui_io::output_write_number(&r);
                     }
                 }
             }
             OP_POPCHAR => {
                 if stackok {
-                    if state.selected < bands {
+                    if is_queue {
+                        let r = lj::queue_pop(state.selected_ref);
+                        aheui_io::output_write_utf8(&r);
+                    } else if state.selected < bands {
                         let top_slot = state.selected * cap + (state.sp & cap_mask);
                         let word = state.vals[top_slot];
                         if state.sp >= cap {
-                            state.vals[top_slot] =
-                                jit_win_store(lj::pop_base_known_nonempty(state.selected_ref));
+                            state.vals[top_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
                         jit_write_utf8(word);
-                    } else {
+                    } else if state.selected == VAL_PORT {
                         let r = lj::pop_base_known_nonempty(state.selected_ref);
+                        aheui_io::output_write_utf8(&r);
+                    } else {
+                        let r = lj::stack_pop(state.selected_ref);
                         aheui_io::output_write_utf8(&r);
                     }
                 }

@@ -78,6 +78,7 @@ fn run_census(label: &str, driver: JitDriverSpec) {
             transform: Default::default(),
             jit_drivers: vec![driver],
             register_trait_families: Vec::new(),
+            helper_graphs: Vec::new(),
         },
     };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

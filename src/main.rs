@@ -250,7 +250,60 @@ fn maybe_print_jit_stats() {
             p.abort_force_quasiimmut,
             p.abort_segmented_trace,
         );
+        // Tracing + backend is the compile bill. Wall minus this is the
+        // remaining interpreter / compiled-run time, which is what to
+        // compare against an AOT binary of the same program.
+        eprintln!(
+            "[jit-stats] tracing_ms={:.1} backend_ms={:.1} compile_ms={:.1}",
+            p.tracing_time_ns as f64 / 1e6,
+            p.backend_time_ns as f64 / 1e6,
+            (p.tracing_time_ns + p.backend_time_ns) as f64 / 1e6,
+        );
+        print_jitprof_summary(&p, &stats);
     }
+}
+
+/// jitprof.py `_print_stats` line set, emitted on stderr under `MAJIT_STATS`.
+/// `Profiler.print_stats` itself is gated on `MAJIT_LOG` (`have_debug_prints`),
+/// so the snapshot published by `mainloop` is formatted here instead.
+#[cfg(feature = "jit")]
+fn print_jitprof_summary(
+    p: &aheui_jit::majit_metainterp::jitprof::JitProfilerSnapshot,
+    stats: &aheui_jit::majit_metainterp::JitStats,
+) {
+    let intline = |label: &str, value: usize| {
+        let pad = " ".repeat(13usize.saturating_sub(label.len()));
+        eprintln!("{label}:{pad}\t{value}");
+    };
+    let timeline = |label: &str, value: usize, ns: u64| {
+        let pad = " ".repeat(13usize.saturating_sub(label.len()));
+        eprintln!("{label}:{pad}\t{value}\t{:.6}", ns as f64 / 1e9);
+    };
+    timeline("Tracing", p.tracing, p.tracing_time_ns);
+    timeline("Backend", p.backend, p.backend_time_ns);
+    intline("ops", p.ops);
+    intline("heapcached ops", p.heapcached_ops);
+    intline("recorded ops", p.recorded_ops);
+    intline("  calls", p.calls);
+    intline("guards", p.guards);
+    intline("opt ops", p.opt_ops);
+    intline("opt guards", p.opt_guards);
+    intline("opt guards shared", p.opt_guards_shared);
+    intline("forcings", p.opt_forcings);
+    intline("abort: trace too long", p.abort_too_long);
+    intline("abort: compiling", p.abort_bridge);
+    intline("abort: vable escape", p.abort_escape);
+    intline("abort: bad loop", p.abort_bad_loop);
+    intline("abort: force quasi-immut", p.abort_force_quasiimmut);
+    intline("abort: segmenting trace", p.abort_segmented_trace);
+    intline("virtualizables forced", p.force_virtualizables);
+    intline("nvirtuals", p.nvirtuals);
+    intline("nvholes", p.nvholes);
+    intline("nvreused", p.nvreused);
+    intline("vecopt tried", p.opt_vectorize_try);
+    intline("vecopt success", p.opt_vectorized);
+    intline("Total # of loops", stats.loops_compiled);
+    intline("Total # of bridges", stats.bridges_compiled);
 }
 
 fn run_program(args: RunArgs) -> Result<(), Box<dyn Error>> {
@@ -299,9 +352,20 @@ fn run_program(args: RunArgs) -> Result<(), Box<dyn Error>> {
 
     #[cfg(feature = "jit")]
     if args.use_jit() {
-        let exitcode = aheui_jit::mainloop(&program, aheui_jit::jit_threshold());
+        let repeats = std::env::var("AHEUI_REPEAT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1u32);
+        let mut exitcode = None;
+        for i in 0..repeats {
+            let t0 = Instant::now();
+            exitcode = Some(aheui_jit::mainloop(&program, aheui_jit::jit_threshold()));
+            eprintln!("[repeat {i}] {:?}", t0.elapsed());
+        }
         maybe_print_jit_stats();
-        exit_with(exit_code_to_i32(exitcode));
+        exit_with(exit_code_to_i32(
+            exitcode.expect("AHEUI_REPEAT must be >= 1"),
+        ));
     }
 
     #[cfg(feature = "naive")]

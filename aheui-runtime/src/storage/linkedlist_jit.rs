@@ -14,10 +14,56 @@
 //! ref register bank and uses explicit `ref(Stack)` metadata on inline helpers
 //! to lower field access without changing the concrete Rust ABI.
 
-use super::linkedlist::{LinkedList, ListBase, Queue, Stack};
+use super::linkedlist::{LinkedList, ListBase, Stack};
 use crate::value::*;
 
-// Stack helpers.
+// Stack helpers. Inlined array: `buf[size]`, allocated on first push.
+// `ListBase::head` is declared so the inlined prefix still occupies the
+// leading pointer slot; stack/queue ops do not load it.
+
+#[inline(never)]
+pub fn stack_overflow(_stack: usize) {
+    panic!("stack overflow");
+}
+
+#[inline(never)]
+pub fn stack_ensure_buf(stack: usize) {
+    unsafe { (*(stack as *mut Stack)).ensure_buf() }
+}
+
+#[inline(always)]
+#[majit_macros::jit_inline(
+    trace_cfg = (feature = "jit"),
+    ref_params = {
+        stack: ref(super::linkedlist::Stack),
+    },
+    int_fields = {
+        super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Stack::cap => u32,
+    },
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
+    },
+    calls = {
+        stack_ensure_buf => residual_void,
+        stack_overflow => residual_void,
+    },
+    inlined_prefix = {
+        super::linkedlist::Stack::base => super::linkedlist::ListBase,
+    },
+)]
+pub fn stack_push(stack: usize, value: Val) {
+    if stack.cap == 0u32 {
+        stack_ensure_buf(stack);
+    }
+    let size = stack.size;
+    if size == 65536u32 {
+        stack_overflow(stack);
+    }
+    stack.buf[size] = value;
+    stack.size = size + 1u32;
+}
 
 #[inline(always)]
 #[majit_macros::jit_inline(
@@ -28,24 +74,44 @@ use crate::value::*;
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
-    struct_allocs = { super::linkedlist::Node => alloc_node_jit, },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
-pub fn stack_push(stack: usize, value: Val) {
-    let old_head = stack.head;
-    let new_node = super::linkedlist::Node {
-        value,
-        next: old_head,
-    };
-    stack.head = new_node;
-    stack.size = stack.size + 1u32;
+pub fn stack_pop(stack: usize) -> Val {
+    let size = stack.size - 1u32;
+    let value = stack.buf[size];
+    stack.size = size;
+    value
+}
+
+#[inline(always)]
+#[majit_macros::jit_inline(
+    trace_cfg = (feature = "jit"),
+    ref_params = {
+        stack: ref(super::linkedlist::Stack),
+    },
+    int_fields = {
+        super::linkedlist::ListBase::size => u32,
+    },
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
+    },
+    inlined_prefix = {
+        super::linkedlist::Stack::base => super::linkedlist::ListBase,
+    },
+)]
+pub fn stack_swap(stack: usize) {
+    let size = stack.size;
+    let a = stack.buf[size - 1u32];
+    let b = stack.buf[size - 2u32];
+    stack.buf[size - 1u32] = b;
+    stack.buf[size - 2u32] = a;
 }
 
 // Concrete ABI shim for the graph-pipeline
@@ -65,34 +131,31 @@ pub fn pop_base_known_nonempty(list: usize) -> Val {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_add => elidable_int,
     },
     native_tag_small = { val_retag_small },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_add(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
     let sum = (r2 >> 1) + (r1 >> 1);
-    next.value = if ((r1 & r2) & 1 != 0) & (((sum << 1) >> 1) == sum) {
+    stack.buf[i2] = if ((r1 & r2) & 1 != 0) & (((sum << 1) >> 1) == sum) {
         val_retag_small(sum)
     } else {
         val_add(r2, r1)
     };
+    stack.size = i1;
 }
 
 #[cfg(not(feature = "bigint-backend"))]
@@ -105,29 +168,26 @@ pub fn stack_add(stack: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_add => elidable_int,
     },
     native_int_binops = { val_add => IntAdd },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_add(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
-    next.value = val_add(r2, r1);
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
+    stack.buf[i2] = val_add(r2, r1);
+    stack.size = i1;
 }
 
 #[cfg(feature = "bigint-backend")]
@@ -140,34 +200,31 @@ pub fn stack_add(stack: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_sub => elidable_int,
     },
     native_tag_small = { val_retag_small },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_sub(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
     let diff = (r2 >> 1) - (r1 >> 1);
-    next.value = if ((r1 & r2) & 1 != 0) & (((diff << 1) >> 1) == diff) {
+    stack.buf[i2] = if ((r1 & r2) & 1 != 0) & (((diff << 1) >> 1) == diff) {
         val_retag_small(diff)
     } else {
         val_sub(r2, r1)
     };
+    stack.size = i1;
 }
 
 #[cfg(not(feature = "bigint-backend"))]
@@ -180,29 +237,26 @@ pub fn stack_sub(stack: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_sub => elidable_int,
     },
     native_int_binops = { val_sub => IntSub },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_sub(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
-    next.value = val_sub(r2, r1);
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
+    stack.buf[i2] = val_sub(r2, r1);
+    stack.size = i1;
 }
 
 #[cfg(feature = "bigint-backend")]
@@ -215,28 +269,24 @@ pub fn stack_sub(stack: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_mul => elidable_int,
     },
     native_tag_small = { val_retag_small },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_mul(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
     // Native smallint mul fast path: untag, sign-extend each operand to 32
     // bits so the i64 product can never overflow, multiply, and re-tag —
     // falling back to val_mul when an operand is a bigint or exceeds the
@@ -246,12 +296,13 @@ pub fn stack_mul(stack: usize) {
     let av32 = (av << 32) >> 32;
     let bv32 = (bv << 32) >> 32;
     let prod = av32 * bv32;
-    next.value =
+    stack.buf[i2] =
         if ((r1 & r2) & 1 != 0) & (av32 == av) & (bv32 == bv) & (((prod << 1) >> 1) == prod) {
             val_retag_small(prod)
         } else {
             val_mul(r2, r1)
         };
+    stack.size = i1;
 }
 
 #[cfg(not(feature = "bigint-backend"))]
@@ -264,29 +315,26 @@ pub fn stack_mul(stack: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_mul => elidable_int,
     },
     native_int_binops = { val_mul => IntMul },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_mul(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
-    next.value = val_mul(r2, r1);
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
+    stack.buf[i2] = val_mul(r2, r1);
+    stack.size = i1;
 }
 
 #[inline(always)]
@@ -307,31 +355,31 @@ pub fn stack_mod(stack: usize) {
     },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Stack::cap => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
-    struct_allocs = { super::linkedlist::Node => alloc_node_jit, },
-    headerless_structs = { super::linkedlist::Node, },
+    calls = {
+        stack_ensure_buf => residual_void,
+        stack_overflow => residual_void,
+    },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_dup(stack: usize) {
-    // linkedlist.py Stack.dup -- `self.push(self.head.value)`, flattened
-    // here into the three statements that push expands to.  The queue's `dup`
-    // is a separate definition (`Queue.dup`) that expands the same way;
-    // they are two implementations of a method every storage overrides, not one
-    // implementation reached twice, so they stay two helpers.
-    let head = stack.head;
-    let top_val = head.value;
-    let new_node = super::linkedlist::Node {
-        value: top_val,
-        next: head,
-    };
-    stack.head = new_node;
-    stack.size = stack.size + 1u32;
+    if stack.cap == 0u32 {
+        stack_ensure_buf(stack);
+    }
+    let size = stack.size;
+    if size == 65536u32 {
+        stack_overflow(stack);
+    }
+    let top_val = stack.buf[size - 1u32];
+    stack.buf[size] = top_val;
+    stack.size = size + 1u32;
 }
 
 // Concrete ABI shim for the graph-pipeline `linkedlist::swap_base_known_two`
@@ -351,33 +399,30 @@ pub fn swap_base_known_two(list: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_ge_jit => elidable_int,
     },
     native_tag_small = { val_retag_small },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_cmp(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
-    next.value = if (r1 & r2) & 1 != 0 {
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
+    stack.buf[i2] = if (r1 & r2) & 1 != 0 {
         val_retag_small((r2 >= r1) as i64)
     } else {
         val_ge_jit(r2, r1)
     };
+    stack.size = i1;
 }
 
 #[cfg(not(feature = "bigint-backend"))]
@@ -390,27 +435,24 @@ pub fn stack_cmp(stack: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
     },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_cmp(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
-    next.value = (r2 >= r1) as i64;
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
+    stack.buf[i2] = (r2 >= r1) as i64;
+    stack.size = i1;
 }
 
 // JIT-callable wrappers for node allocation and value arithmetic.
@@ -445,302 +487,298 @@ pub fn val_ge_jit(a: Val, b: Val) -> Val {
     }
 }
 
-// Queue helpers.
+// Queue helpers. Inlined ring: `buf[(head+off) & MASK]`, constant cap.
+
+#[inline(never)]
+pub fn queue_overflow(_queue: usize) {
+    panic!("queue overflow");
+}
 
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
-    calls = {
-        alloc_node_jit => nursery_alloc_ref,
-        val_from_i32 => elidable_int_cannot_raise,
-    },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    calls = { queue_overflow => residual_void },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_push(queue: usize, value: Val) {
-    // linkedlist.py Queue.push — write the value into the current tail
-    // (dummy) node and append a fresh null-next sentinel as the new tail.
-    // Allocate the sentinel FIRST and read `tail` only AFTER, so no Node ref is
-    // held across the collecting alloc: `alloc_node_jit` can collect on the
-    // concrete path, and `collect` forwards the in-memory `queue.tail` slot, so
-    // a post-alloc read yields the forwarded pointer. Passing `next = 0` (null)
-    // lets the inline nursery bump init `next@8` from the arg, avoiding a
-    // null-ref store the IR cannot lower — do not restore an
-    // `alloc_node_jit(_, tail)` next-arg (that reintroduces the keep-root dance
-    // this ordering replaces).
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = value;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    let size = queue.size;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = value;
+    queue.size = size + 1u32;
 }
 
-// Queue arithmetic (linkedlist.py): _get_2_values pops two front values,
-// _put_value pushes the result at the tail. Inlined as queue_pop x2 + the native
-// smallint fast path (mirroring stack_add/sub/mul) + the queue_push tail-sentinel
-// append. The result Val is not a Node, so holding it across the sentinel alloc's
-// collect is safe (node-collect never moves values); the popped nodes are freed
-// before the alloc. `maybe_collect_bigints` is dropped, matching the inlined
-// stack arithmetic.
+#[inline(always)]
+#[majit_macros::jit_inline(
+    trace_cfg = (feature = "jit"),
+    ref_params = { queue: ref(super::linkedlist::Queue) },
+    int_fields = {
+        super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
+    },
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
+    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
+)]
+pub fn queue_pop(queue: usize) -> Val {
+    let head = queue.front;
+    let value = queue.buf[head];
+    queue.front = (head + 1u32) & 65535u32;
+    queue.size = queue.size - 1u32;
+    value
+}
+
+#[inline(always)]
+#[majit_macros::jit_inline(
+    trace_cfg = (feature = "jit"),
+    ref_params = { queue: ref(super::linkedlist::Queue) },
+    int_fields = {
+        super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
+    },
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
+    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
+)]
+pub fn queue_swap(queue: usize) {
+    let _size = queue.size; // prefix word ahead of `buf`
+    let head = queue.front;
+    let i1 = (head + 1u32) & 65535u32;
+    let a = queue.buf[head];
+    let b = queue.buf[i1];
+    queue.buf[head] = b;
+    queue.buf[i1] = a;
+}
+
+#[inline(always)]
+#[majit_macros::jit_inline(
+    trace_cfg = (feature = "jit"),
+    ref_params = { queue: ref(super::linkedlist::Queue) },
+    int_fields = {
+        super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
+    },
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
+    },
+    calls = { queue_overflow => residual_void },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
+)]
+pub fn queue_dup(queue: usize) {
+    let size = queue.size;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let head = queue.front;
+    let front = queue.buf[head];
+    let new_head = (head + 65535u32) & 65535u32;
+    queue.buf[new_head] = front;
+    queue.front = new_head;
+    queue.size = size + 1u32;
+}
+
 #[cfg(feature = "bigint-backend")]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
         val_add => elidable_int,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
     native_tag_small = { val_retag_small },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_add(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let sum = (r2 >> 1) + (r1 >> 1);
     let result = if ((r1 & r2) & 1 != 0) & (((sum << 1) >> 1) == sum) {
         val_retag_small(sum)
     } else {
         val_add(r2, r1)
     };
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(not(feature = "bigint-backend"))]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
         val_add => elidable_int,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
     native_int_binops = { val_add => IntAdd },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_add(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let result = val_add(r2, r1);
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(feature = "bigint-backend")]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
         val_sub => elidable_int,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
     native_tag_small = { val_retag_small },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_sub(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let diff = (r2 >> 1) - (r1 >> 1);
     let result = if ((r1 & r2) & 1 != 0) & (((diff << 1) >> 1) == diff) {
         val_retag_small(diff)
     } else {
         val_sub(r2, r1)
     };
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(not(feature = "bigint-backend"))]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
         val_sub => elidable_int,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
     native_int_binops = { val_sub => IntSub },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_sub(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let result = val_sub(r2, r1);
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(feature = "bigint-backend")]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
         val_mul => elidable_int,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
     native_tag_small = { val_retag_small },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_mul(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let av = r2 >> 1;
     let bv = r1 >> 1;
     let av32 = (av << 32) >> 32;
@@ -752,231 +790,196 @@ pub fn queue_mul(queue: usize) {
         } else {
             val_mul(r2, r1)
         };
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(not(feature = "bigint-backend"))]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
         val_mul => elidable_int,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
     native_int_binops = { val_mul => IntMul },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_mul(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let result = val_mul(r2, r1);
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
-}
-
-#[inline(always)]
-pub fn queue_div(queue: usize) {
-    unsafe { (*(queue as *mut Queue)).div() }
-}
-
-#[inline(always)]
-pub fn queue_mod(queue: usize) {
-    unsafe { (*(queue as *mut Queue)).modulo() }
-}
-
-#[inline(always)]
-#[majit_macros::jit_inline(
-    trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
-    int_fields = {
-        super::linkedlist::ListBase::size => u32,
-    },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
-    },
-    struct_allocs = { super::linkedlist::Node => alloc_node_jit, },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
-)]
-pub fn queue_dup(queue: usize) {
-    // linkedlist.py Queue.dup — duplicate the head node (front). Same
-    // shape as `stack_dup`; the queue's `tail` is untouched. Inlined (not a
-    // residual call) so the head/size mutation is tracked by the optimizer and
-    // a following pop reads the post-dup values instead of a stale cache.
-    let head = queue.head;
-    let top_val = head.value;
-    let new_node = super::linkedlist::Node {
-        value: top_val,
-        next: head,
-    };
-    queue.head = new_node;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(feature = "bigint-backend")]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
+        val_div => elidable_int,
+    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
+)]
+pub fn queue_div(queue: usize) {
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
+    let result = val_div(r2, r1);
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
+}
+
+#[cfg(feature = "bigint-backend")]
+#[inline(always)]
+#[majit_macros::jit_inline(
+    trace_cfg = (feature = "jit"),
+    ref_params = { queue: ref(super::linkedlist::Queue) },
+    int_fields = {
+        super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
+    },
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
+    },
+    calls = {
+        queue_overflow => residual_void,
+        val_mod => elidable_int,
+    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
+)]
+pub fn queue_mod(queue: usize) {
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
+    let result = val_mod(r2, r1);
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
+}
+
+#[cfg(feature = "bigint-backend")]
+#[inline(always)]
+#[majit_macros::jit_inline(
+    trace_cfg = (feature = "jit"),
+    ref_params = { queue: ref(super::linkedlist::Queue) },
+    int_fields = {
+        super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
+    },
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
+    },
+    calls = {
+        queue_overflow => residual_void,
         val_ge_jit => elidable_int,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
     native_tag_small = { val_retag_small },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_cmp(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let result = if (r1 & r2) & 1 != 0 {
         val_retag_small((r2 >= r1) as i64)
     } else {
         val_ge_jit(r2, r1)
     };
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(not(feature = "bigint-backend"))]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
-    calls = {
-        free_node_jit => concrete_only_void,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
-    },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    calls = { queue_overflow => residual_void },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_cmp(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let result = (r2 >= r1) as i64;
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
-
-// Raw-word mode equivalents of the tagged-value helpers.
-//
-// Same storage work as the helpers above, raw-word arithmetic instead of
-// tagged. The mainloop picks between a twin and its sibling on the `bm` green,
-// so the choice is made once at record time and compiled code never tests the
-// mode.
-//
-// Every route out of mode 0 must sit on the failure side of a guard. This is a
-// correctness invariant rather than an optimization: the
-// conversion walks the storage and retags every value it can reach, and from
-// inside compiled code it can reach neither a value the trace has already
-// loaded into a register nor a node the trace has not materialised yet. Both
-// would keep their raw words while everything around them turned tagged.
-//
-// So `val_add`/`val_sub`/`val_mul` appear only in the `None` arm of a
-// `checked_*`, which the tracer records as a `guard_no_overflow`, and `val_div`
-// only behind an explicit divisor test. The conversion then runs after the
-// deopt, in the interpreter, where the storage is materialised and no register
-// holds a value.
-//
-// `>> 0` reads the mode-0 word unchanged, the way `>> 1` untags in the tagged
-// twins. It is written this way — rather than through an accessor — because an
-// unregistered call is silently skipped by the lowerer rather than rejected.
 
 #[cfg(feature = "bigint-backend")]
 #[inline(always)]
@@ -988,31 +991,28 @@ pub fn queue_cmp(queue: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_add => elidable_int,
     },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_add_raw(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
-    next.value = match r2.checked_add(r1) {
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
+    stack.buf[i2] = match r2.checked_add(r1) {
         Some(sum) => sum,
         None => val_add(r2, r1),
     };
+    stack.size = i1;
 }
 
 #[cfg(feature = "bigint-backend")]
@@ -1025,31 +1025,28 @@ pub fn stack_add_raw(stack: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_sub => elidable_int,
     },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_sub_raw(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
-    next.value = match r2.checked_sub(r1) {
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
+    stack.buf[i2] = match r2.checked_sub(r1) {
         Some(diff) => diff,
         None => val_sub(r2, r1),
     };
+    stack.size = i1;
 }
 
 #[cfg(feature = "bigint-backend")]
@@ -1062,31 +1059,28 @@ pub fn stack_sub_raw(stack: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_mul => elidable_int,
     },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_mul_raw(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
-    next.value = match r2.checked_mul(r1) {
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
+    stack.buf[i2] = match r2.checked_mul(r1) {
         Some(prod) => prod,
         None => val_mul(r2, r1),
     };
+    stack.size = i1;
 }
 
 #[cfg(feature = "bigint-backend")]
@@ -1099,28 +1093,25 @@ pub fn stack_mul_raw(stack: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
     },
     native_int_binops = { val_ge_raw => IntGe },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_cmp_raw(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
-    next.value = val_ge_raw(r2, r1);
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
+    stack.buf[i2] = val_ge_raw(r2, r1);
+    stack.size = i1;
 }
 
 #[cfg(feature = "bigint-backend")]
@@ -1133,38 +1124,35 @@ pub fn stack_cmp_raw(stack: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_div => elidable_int,
         val_div_raw => elidable_int_cannot_raise,
     },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_div_raw(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
     // Divisor −1 is guarded out wholesale: it is the only divisor for which a
     // quotient can fail to fit the word (`i64::MIN / -1`), and `val_div` leaves
     // mode 0 for that one. Testing the divisor alone keeps the test to a single
     // compare, and the arm the tracer records for it puts the conversion in the
     // interpreter.
-    next.value = if (r1 >> 0) == -1 {
+    stack.buf[i2] = if (r1 >> 0) == -1 {
         val_div(r2, r1)
     } else {
         val_div_raw(r2, r1)
     };
+    stack.size = i1;
 }
 
 #[cfg(feature = "bigint-backend")]
@@ -1177,337 +1165,262 @@ pub fn stack_div_raw(stack: usize) {
     int_fields = {
         super::linkedlist::ListBase::size => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Stack::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
         val_mod_raw => elidable_int_cannot_raise,
     },
-    headerless_structs = { super::linkedlist::Node, },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
     },
 )]
 pub fn stack_mod_raw(stack: usize) {
-    let top_node = stack.head;
-    let r1 = top_node.value;
-    let next = top_node.next;
-    stack.head = next;
-    stack.size = stack.size - 1u32;
-    free_node_jit(top_node);
-    let r2 = next.value;
+    let size = stack.size;
+    let i1 = size - 1u32;
+    let i2 = size - 2u32;
+    let r1 = stack.buf[i1];
+    let r2 = stack.buf[i2];
     // No guard: every remainder fits the word, `i64::MIN % -1` included.
-    next.value = val_mod_raw(r2, r1);
+    stack.buf[i2] = val_mod_raw(r2, r1);
+    stack.size = i1;
 }
 
 #[cfg(feature = "bigint-backend")]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
         val_add => elidable_int,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_add_raw(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let result = match r2.checked_add(r1) {
         Some(sum) => sum,
         None => val_add(r2, r1),
     };
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(feature = "bigint-backend")]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
         val_sub => elidable_int,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_sub_raw(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let result = match r2.checked_sub(r1) {
         Some(diff) => diff,
         None => val_sub(r2, r1),
     };
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(feature = "bigint-backend")]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
         val_mul => elidable_int,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_mul_raw(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let result = match r2.checked_mul(r1) {
         Some(prod) => prod,
         None => val_mul(r2, r1),
     };
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(feature = "bigint-backend")]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
+        queue_overflow => residual_void,
+        val_ge_raw => elidable_int,
     },
-    native_int_binops = { val_ge_raw => IntGe },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_cmp_raw(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let result = val_ge_raw(r2, r1);
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(feature = "bigint-backend")]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
         val_div => elidable_int,
         val_div_raw => elidable_int_cannot_raise,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_div_raw(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
-    // Divisor −1 guarded out, as in `stack_div_raw`.
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let result = if (r1 >> 0) == -1 {
         val_div(r2, r1)
     } else {
         val_div_raw(r2, r1)
     };
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(feature = "bigint-backend")]
 #[inline(always)]
 #[majit_macros::jit_inline(
     trace_cfg = (feature = "jit"),
-    ref_params = {
-        queue: ref(super::linkedlist::Queue),
-    },
+    ref_params = { queue: ref(super::linkedlist::Queue) },
     int_fields = {
         super::linkedlist::ListBase::size => u32,
+        super::linkedlist::Queue::front => u32,
     },
-    ref_fields = {
-        super::linkedlist::ListBase::head => super::linkedlist::Node,
-        super::linkedlist::Queue::tail => super::linkedlist::Node,
-        super::linkedlist::Node::next => super::linkedlist::Node,
+    array_fields = {
+        super::linkedlist::ListBase::head => i64,
+        super::linkedlist::Queue::buf => i64,
     },
     calls = {
-        free_node_jit => concrete_only_void,
+        queue_overflow => residual_void,
         val_mod_raw => elidable_int_cannot_raise,
-        val_from_i32 => elidable_int_cannot_raise,
-        alloc_node_jit => nursery_alloc_ref,
     },
-    headerless_structs = { super::linkedlist::Node, },
-    inlined_prefix = {
-        super::linkedlist::Queue::base => super::linkedlist::ListBase,
-    },
+    inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
 pub fn queue_mod_raw(queue: usize) {
-    let n1 = queue.head;
-    let r1 = n1.value;
-    let n2 = n1.next;
-    queue.head = n2;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n1);
-    let r2 = n2.value;
-    let n3 = n2.next;
-    queue.head = n3;
-    queue.size = queue.size - 1u32;
-    free_node_jit(n2);
+    let head = queue.front;
+    let r1 = queue.buf[head];
+    let head2 = (head + 1u32) & 65535u32;
+    let r2 = queue.buf[head2];
+    let size = queue.size - 2u32;
+    queue.front = (head2 + 1u32) & 65535u32;
+    queue.size = size;
     let result = val_mod_raw(r2, r1);
-    let sentinel_val = val_from_i32(0);
-    let new_sentinel = alloc_node_jit(sentinel_val, 0);
-    let tail = queue.tail;
-    tail.value = result;
-    tail.next = new_sentinel;
-    queue.tail = new_sentinel;
-    queue.size = queue.size + 1u32;
+    if size == 65536u32 {
+        queue_overflow(queue);
+    }
+    let idx = (queue.front + size) & 65535u32;
+    queue.buf[idx] = result;
+    queue.size = size + 1u32;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::linkedlist::Queue;
 
     #[test]
     fn stack_push_pop_roundtrip() {
@@ -1517,9 +1430,9 @@ mod tests {
         stack_push(p, val_from_i32(1));
         stack_push(p, val_from_i32(2));
         stack_push(p, val_from_i32(3));
-        assert_eq!(val_to_i64(&pop_base_known_nonempty(p)), 3);
-        assert_eq!(val_to_i64(&pop_base_known_nonempty(p)), 2);
-        assert_eq!(val_to_i64(&pop_base_known_nonempty(p)), 1);
+        assert_eq!(val_to_i64(&stack_pop(p)), 3);
+        assert_eq!(val_to_i64(&stack_pop(p)), 2);
+        assert_eq!(val_to_i64(&stack_pop(p)), 1);
     }
 
     #[test]
@@ -1531,7 +1444,7 @@ mod tests {
         stack_push(p, val_from_i32(3));
         // add: r1=3, r2=7, push r2+r1=10 (replaces top)
         stack_add(p);
-        assert_eq!(val_to_i64(&pop_base_known_nonempty(p)), 10);
+        assert_eq!(val_to_i64(&stack_pop(p)), 10);
     }
 
     #[test]
@@ -1542,9 +1455,9 @@ mod tests {
         queue_push(p, val_from_i32(1));
         queue_push(p, val_from_i32(2));
         queue_push(p, val_from_i32(3));
-        assert_eq!(val_to_i64(&pop_base_known_nonempty(p)), 1);
-        assert_eq!(val_to_i64(&pop_base_known_nonempty(p)), 2);
-        assert_eq!(val_to_i64(&pop_base_known_nonempty(p)), 3);
+        assert_eq!(val_to_i64(&queue_pop(p)), 1);
+        assert_eq!(val_to_i64(&queue_pop(p)), 2);
+        assert_eq!(val_to_i64(&queue_pop(p)), 3);
     }
 
     #[test]
@@ -1556,6 +1469,6 @@ mod tests {
         queue_push(p, val_from_i32(3));
         // Queue::add pops front twice (r1=7, r2=3), pushes r2+r1=10 to back.
         queue_add(p);
-        assert_eq!(val_to_i64(&pop_base_known_nonempty(p)), 10);
+        assert_eq!(val_to_i64(&queue_pop(p)), 10);
     }
 }

@@ -141,8 +141,15 @@ fn main() {
                 register_trait_families: Vec::new(),
                 // The live portal is macro-generated in aheuinterpreter.
                 jit_drivers: Vec::new(),
+                helper_graphs: Vec::new(),
             },
         },
+        // Residual fnaddrs are patched when the table is materialized
+        // (`jitcode_runtime::runtime_fnaddr_bindings`). Analyze does not
+        // need host PyType singletons.
+        &[],
+        &[],
+        majit_translate::HostStaticAddrs::default(),
     );
     for root in &helper_roots {
         assert!(

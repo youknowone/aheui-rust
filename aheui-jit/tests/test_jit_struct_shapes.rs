@@ -29,20 +29,23 @@ struct AheuiListBase {
     size: usize,
 }
 
-/// Stack backed by a singly-linked list: the base and nothing else.
+/// Stack: the shared base, then the value buffer pointer and its capacity.
 #[jit_struct]
 struct AheuiStack {
     head: Option<Box<AheuiNode>>,
     size: usize,
+    buf: *mut i64,
+    cap: u32,
 }
 
-/// Queue backed by a singly-linked list. `tail` is the queue's own word, so it
-/// follows the base's two rather than sitting beside `head`.
+/// Queue: the shared base, then the ring buffer pointer, capacity, and front.
 #[jit_struct]
 struct AheuiQueue {
     head: Option<Box<AheuiNode>>,
     size: usize,
-    tail: Option<Box<AheuiNode>>,
+    buf: *mut i64,
+    cap: u32,
+    front: u32,
 }
 
 /// Port (aheui-specific I/O storage).
@@ -87,8 +90,14 @@ fn aheui_shapes_register_descrs() {
              slots the base's already hold for the same object",
         );
     }
-    assert_eq!(AheuiStack::__MAJIT_FIELD_NAMES, &["head", "size"]);
-    assert_eq!(AheuiQueue::__MAJIT_FIELD_NAMES, &["head", "size", "tail"]);
+    assert_eq!(
+        AheuiStack::__MAJIT_FIELD_NAMES,
+        &["head", "size", "buf", "cap"]
+    );
+    assert_eq!(
+        AheuiQueue::__MAJIT_FIELD_NAMES,
+        &["head", "size", "buf", "cap", "front"]
+    );
     assert_eq!(
         AheuiPort::__MAJIT_FIELD_NAMES,
         &["head", "size", "last_push"]
@@ -110,14 +119,17 @@ fn the_mirrors_stand_for_the_runtime_layout() {
     assert_eq!(std::mem::offset_of!(Port, base), 0);
     assert_eq!(std::mem::offset_of!(ListBase, head), 0);
 
-    // `tail` and `last_push` are declared after the base, so they begin at or
-    // past its end — never inside the region `head` and `size` occupy.
+    // Own words are declared after the base, so they begin at or past its
+    // end — never inside the region `head` and `size` occupy.
     let base_extent = std::mem::size_of::<ListBase>();
-    assert!(std::mem::offset_of!(Queue, tail) >= base_extent);
     assert!(std::mem::offset_of!(Port, last_push) >= base_extent);
+    assert_eq!(std::mem::offset_of!(Stack, buf), base_extent);
+    assert_eq!(std::mem::offset_of!(Queue, buf), base_extent);
 
-    // Stack adds nothing, so it is the base's size exactly.
-    assert_eq!(std::mem::size_of::<Stack>(), base_extent);
+    // `Stack` is `ListBase` (16 = head 8 + size u32 4 + pad 4) plus `buf`
+    // (*mut Val, 8) plus `cap` (u32, 4) plus tail pad 4 for pointer align.
+    assert_eq!(std::mem::size_of::<Stack>(), 32);
+    assert_eq!(std::mem::size_of::<Queue>(), 32);
 }
 
 #[test]
@@ -136,29 +148,26 @@ fn aheui_node_field_types_match() {
     assert_eq!(next_fd.field_type(), Type::Ref);
 }
 
-/// The queue's own word takes the slot after the base's, not one of theirs.
+/// The port's own word takes the slot after the base's, not one of theirs.
 ///
 /// A field descriptor carries an `index_in_parent`, and the optimizer's
 /// per-object field cache is keyed by it — two fields of one object that report
-/// the same slot are served from the same entry, so a `tail` read can be
-/// answered with what a `head` store left behind. `tail` is the queue's third
-/// word because the base contributes two ahead of it; numbering it 0 is what a
-/// layout built from the queue's own fields alone would produce.
+/// the same slot are served from the same entry.
 #[test]
-fn the_queues_own_word_follows_the_bases() {
+fn the_ports_own_word_follows_the_bases() {
     let mut gc = GcCache::new();
-    let _ = AheuiQueue::__majit_register_descrs(&mut gc);
-    let key = LLType::struct_key(AheuiQueue::__majit_type_id());
+    let _ = AheuiPort::__majit_register_descrs(&mut gc);
+    let key = LLType::struct_key(AheuiPort::__majit_type_id());
     let fields = gc._cache_field.get(&key).unwrap();
     let head = fields.get("head").unwrap();
     let size = fields.get("size").unwrap();
-    let tail = fields.get("tail").unwrap();
-    assert!(!std::sync::Arc::ptr_eq(head, tail));
+    let last_push = fields.get("last_push").unwrap();
+    assert!(!std::sync::Arc::ptr_eq(head, last_push));
     let head_fd = head.as_field_descr().unwrap();
     let size_fd = size.as_field_descr().unwrap();
-    let tail_fd = tail.as_field_descr().unwrap();
-    assert_ne!(head_fd.offset(), tail_fd.offset());
+    let last_fd = last_push.as_field_descr().unwrap();
+    assert_ne!(head_fd.offset(), last_fd.offset());
     assert_eq!(head_fd.index_in_parent(), 0);
     assert_eq!(size_fd.index_in_parent(), 1);
-    assert_eq!(tail_fd.index_in_parent(), 2);
+    assert_eq!(last_fd.index_in_parent(), 2);
 }
