@@ -301,7 +301,7 @@ mod bigint_gc {
                 tid
             };
             BIGINT_GC_TYPE_ID.store(tid, Ordering::Release);
-            majit_gc::shadow_stack::register_extra_root_walker(walk_aheui_bigint_roots);
+            majit_gc::shadow_stack::register_extra_root_walker(walk_aheui_bigint_roots, "aheui_bigint_roots");
         });
 
         GC_THREAD_REGISTERED.with(|registered| {
