@@ -99,25 +99,16 @@ pub fn jit_threshold() -> u32 {
         .unwrap_or(majit_metainterp::jit::PARAMETERS.threshold)
 }
 
-/// The JIT trace budget, in recorded ops.
+/// Optional startup override for the driver's trace_limit parameter.
 ///
-/// Well above majit's `DEFAULT_TRACE_LIMIT`, and above what the corpus's
-/// largest whole-program trace records, so those programs compile one loop
-/// with no abort. It is not the fastest setting — a trace that large costs
-/// more to optimize and assemble than the run earns back — but it is the one
-/// the committed `jitstats` baselines were recorded under, and lowering it
-/// moves their `loops_aborted` and `guard_failures` floors.
-///
-/// [`trace_limit`] exposes an override for sweeping it.
-pub const TRACE_LIMIT: u32 = 70000;
-
-/// Trace budget, with a MAJIT_TRACE_LIMIT startup override.
+/// Without it the driver keeps majit's default. A whole-program recording
+/// longer than that aborts once and is compiled as a segmented loop whose
+/// bridges close back onto it.
 #[cfg(feature = "jit")]
-pub fn trace_limit() -> u32 {
+fn trace_limit_override() -> Option<i64> {
     std::env::var("MAJIT_TRACE_LIMIT")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(TRACE_LIMIT)
 }
 
 /// Optional startup override for the driver's trace_eagerness parameter.
@@ -1882,7 +1873,9 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         // a virtual node becomes a null head while the recorded size stays nonzero.
         driver.register_blackhole_allocator(AheuiBlackholeAllocator);
 
-        driver.set_param("trace_limit", trace_limit() as i64);
+        if let Some(limit) = trace_limit_override() {
+            driver.set_param("trace_limit", limit);
+        }
         // RPython's default is 200. aheui.aheui trips tens of thousands of
         // distinct cold guards that each fail well below that, so they
         // never grow a bridge and every miss re-enters the blackhole.
