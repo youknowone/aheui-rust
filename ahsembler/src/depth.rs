@@ -510,6 +510,8 @@ mod tests {
             values: Vec::new(),
             labels: Default::default(),
             size: 0,
+            cap: 64,
+            bands: 0,
         };
         for _ in 0..8 {
             for pool in 0..STORAGE_COUNT {
@@ -533,6 +535,8 @@ mod tests {
             values: vec![0; 100_000],
             labels: Default::default(),
             size: 100_000,
+            cap: 64,
+            bands: 0,
         };
         program.opcodes[0] = OP_JMP;
         program.values[0] = 99_999;
@@ -552,6 +556,8 @@ mod tests {
             values: vec![4, 4, 3, 0],
             labels: Default::default(),
             size: 4,
+            cap: 64,
+            bands: 0,
         };
         let d = max_pool_depths(&program);
         assert_eq!(d[0], DepthBound::Bounded(2));
@@ -573,6 +579,8 @@ mod tests {
             values: vec![0, 1, 1, 2, 4, 0, 0],
             labels,
             size: 7,
+            cap: 64,
+            bands: 0,
         };
         program.resolve_jump_targets();
         let d = max_pool_depths(&program);
@@ -599,6 +607,8 @@ mod tests {
             values: vec![4, 0, 1, 1, 2, 4, 0, 2],
             labels,
             size: 8,
+            cap: 64,
+            bands: 0,
         };
         program.resolve_jump_targets();
         let d = max_pool_depths(&program);
@@ -618,6 +628,8 @@ mod tests {
             values: vec![0, 4, 0],
             labels,
             size: 3,
+            cap: 64,
+            bands: 0,
         };
         program.resolve_jump_targets();
         let d = max_pool_depths(&program);
@@ -639,6 +651,8 @@ mod tests {
             values: vec![4, 4, 4, 4, 0, 0, 4, 0],
             labels,
             size: 8,
+            cap: 64,
+            bands: 0,
         };
         program.resolve_jump_targets();
         let d = max_pool_depths(&program);
@@ -713,6 +727,8 @@ mod tests {
             values: vec![4, 0, 0, 0],
             labels: Default::default(),
             size: 4,
+            cap: 64,
+            bands: 0,
         };
         program.resolve_jump_targets();
         let mut read = |_| 0;
@@ -726,6 +742,8 @@ mod tests {
             values: vec![4, 0, 0, 0],
             labels: Default::default(),
             size: 4,
+            cap: 64,
+            bands: 0,
         };
         program.resolve_jump_targets();
         assert!(measured_pool_depths(&program, 1_000).is_none());

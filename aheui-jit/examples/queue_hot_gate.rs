@@ -75,6 +75,8 @@ fn build_pure_queue_loop(k: i32) -> Program {
         values,
         labels,
         size,
+        cap: 64,
+        bands: 0,
     };
     // Rewrite jump operands from label ids to target pcs.
     program.resolve_jump_targets();

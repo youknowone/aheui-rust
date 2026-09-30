@@ -118,6 +118,8 @@ pub fn linearize(cfg: &Cfg) -> Program {
         values,
         labels,
         size,
+        cap: 64,
+        bands: 0,
     }
 }
 

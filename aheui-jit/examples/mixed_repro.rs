@@ -133,6 +133,8 @@ fn build(mode: &str, k: i32) -> Program {
         values,
         labels,
         size,
+        cap: 64,
+        bands: 0,
     };
     program.resolve_jump_targets();
     program

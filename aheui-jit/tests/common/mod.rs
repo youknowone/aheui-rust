@@ -82,6 +82,8 @@ impl Asm {
             values: std::mem::take(&mut self.values),
             labels: std::mem::take(&mut self.labels),
             size,
+            cap: 64,
+            bands: 0,
         };
         program.resolve_jump_targets();
         program

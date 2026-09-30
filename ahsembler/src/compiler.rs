@@ -6,14 +6,22 @@ use std::{
 use crate::consts::*;
 
 /// A compiled Aheui program: linear sequence of opcodes with operands and labels.
+#[derive(Clone)]
 pub struct Program {
     pub opcodes: Vec<u8>,
     pub values: Vec<i32>,
     pub labels: HashMap<i32, usize>,
     pub size: usize,
+    /// 64 is `CAP_DEFAULT` in aheuinterpreter; ahsembler cannot import it.
+    pub cap: usize,
+    pub bands: usize,
 }
 
 impl Program {
+    /// `_immutable_fields_`: the fields a trace may fold on a constant `Program`.
+    #[doc(hidden)]
+    pub const __MAJIT_IMMUTABLE_FIELDS: &'static str = "cap,bands";
+
     #[inline(always)]
     pub fn get_op(&self, pc: usize) -> u8 {
         self.opcodes[pc]
@@ -675,6 +683,8 @@ impl Compiler {
             values,
             labels: self.label_map,
             size,
+            cap: 64,
+            bands: 0,
         }
     }
 }

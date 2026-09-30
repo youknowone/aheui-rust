@@ -292,7 +292,10 @@ mod bigint_gc {
                 tid
             };
             BIGINT_GC_TYPE_ID.store(tid, Ordering::Release);
-            majit_gc::shadow_stack::register_extra_root_walker(walk_aheui_bigint_roots, "aheui_bigint_roots");
+            majit_gc::shadow_stack::register_extra_root_walker(
+                walk_aheui_bigint_roots,
+                "aheui_bigint_roots",
+            );
         });
 
         GC_THREAD_REGISTERED.with(|registered| {
@@ -511,8 +514,6 @@ fn word_abi_residual_addrs() -> Vec<i64> {
     const _: extern "C" fn(i64) -> Val = jit_tag_val;
     const _: extern "C" fn(i64) -> i64 = jit_tag_word;
     const _: fn() -> i64 = jit_bigint_mode;
-    const _: extern "C" fn() -> i64 = jit_band_count;
-    const _: extern "C" fn() -> i64 = jit_cap;
 
     let mut addrs: Vec<i64> = vec![
         jit_write_number as *const () as usize as i64,
@@ -523,8 +524,6 @@ fn word_abi_residual_addrs() -> Vec<i64> {
         jit_tag_val as *const () as usize as i64,
         jit_tag_word as *const () as usize as i64,
         jit_bigint_mode as *const () as usize as i64,
-        jit_band_count as *const () as usize as i64,
-        jit_cap as *const () as usize as i64,
     ];
     addrs.extend((jit::artifacts().word_abi_fnaddrs)());
     addrs
@@ -801,16 +800,13 @@ pub const CAP_DEFAULT: usize = 64;
 /// The ring size of the running program: [`CAP_DEFAULT`], or the power of two
 /// `--jit=stack_cap=N` or `AHEUI_CAP` named — the argument outranks the
 /// variable. Stored once before the state arrays are sized and read
-/// through [`cap_selected`] / [`jit_cap`] everywhere else, so the array length,
-/// the traced index arithmetic and the root walk cannot disagree.
+/// through [`cap_selected`] everywhere else, then copied onto `Program::cap`
+/// for the trace, so the array length, the traced index arithmetic and the
+/// root walk cannot disagree.
 static CAP_SELECTED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(CAP_DEFAULT);
 fn cap_selected() -> usize {
     CAP_SELECTED.load(std::sync::atomic::Ordering::Relaxed)
-}
-/// The ring size as a green — same footing as [`jit_band_count`].
-extern "C" fn jit_cap() -> i64 {
-    CAP_SELECTED.load(std::sync::atomic::Ordering::Relaxed) as i64
 }
 
 /// The live `AheuiState`, for [`walk_band_values`]. Zero until the mainloop
@@ -860,17 +856,9 @@ fn walk_band_values(visit: &mut dyn FnMut(&mut Val)) {
     }
 }
 
-/// The band count of the running program, for [`jit_band_count`].
+/// The band count of the running program. The root walk reads it here; the
+/// trace reads the same value from `Program::bands`.
 static BAND_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// The band count as a green.
-///
-/// Constant for a run, but a *program* property rather than a compile-time one,
-/// so it enters the trace the way `bm` does: read once per dispatch, bound
-/// before the merge point, and keyed on there.
-extern "C" fn jit_band_count() -> i64 {
-    BAND_COUNT.load(std::sync::atomic::Ordering::Relaxed) as i64
-}
 
 /// Select a smaller ring from static bounds, exact measurement or a bounded
 /// prefix estimate. Estimates may spill to the node chain later in the run.
@@ -1655,6 +1643,9 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
     // guarded again at every opcode instead of following from the last one.
     int_fields = {
         aheui_runtime::storage::linkedlist::ListBase::size => u32,
+        // `usize`, not the undeclared `i64` default: the two differ on wasm32.
+        Program::cap => usize,
+        Program::bands => usize,
     },
     // The three storages embed `ListBase` as their leading field, so a field
     // they do not declare themselves is resolved against it.
@@ -1681,8 +1672,6 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
         jit_write_number => residual_void,
         jit_write_utf8 => residual_void,
         jit_bigint_mode => elidable_int_cannot_raise,
-        jit_band_count => elidable_int_cannot_raise,
-        jit_cap => elidable_int_cannot_raise,
         handoff_enabled => elidable_int_cannot_raise,
         maybe_log_handoff => residual_void_cannot_raise,
         maybe_spdiag_pre_op => residual_void_cannot_raise,
@@ -1812,10 +1801,10 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
     // `kind` fold. A band arm reads its pool index from that Const
     // (`kind - KIND_BAND`) rather than from a second virtualizable.
     // `bm` is pyre's own fifth green — see the module header. It binds through
-    // the same pre-merge-point walker as `kind`. `bands` and `cap` stay
-    // as no-arg `elidable_int_cannot_raise` calls (`jit_band_count` /
-    // `jit_cap`); promoting them at every merge only re-guards values that
-    // cannot change for the life of the run.
+    // the same pre-merge-point walker as `kind`. `bands` and `cap` are
+    // immutable fields of the promoted `program` (`pyjitpl.py
+    // execute_and_record` folds the getfield); promoting them at every merge
+    // only re-guards values that cannot change for the life of the run.
     //
     // `stackok` must stay green. `jit_effective_stacksize_delta(op, stackok)`
     // folds only when the polarity is a merge-point constant; dropping it
@@ -1979,6 +1968,11 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         None => state.vals.len() / cap_selected(),
     };
     BAND_COUNT.store(arms, std::sync::atomic::Ordering::Relaxed);
+    let program = &Program {
+        cap: cap_selected(),
+        bands: arms,
+        ..program.clone()
+    };
     // `selected` starts at 0, which is neither the queue nor the port.
     // Band pool 0 is `KIND_BAND` (`KIND_BAND + selected`).
     state.kind = if 0 < arms { KIND_BAND } else { KIND_STACK };
@@ -2053,13 +2047,14 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         // merge-point key. Bound here rather than hoisted out of the loop
         // because the flip has to change the key the moment it happens.
         let bm = jit_bigint_mode();
-        // The declared band count, bound alongside `bm` so an arm's
-        // band-class test folds inside a specialised trace.
-        let bands = jit_band_count() as usize;
-        // The ring size and its index mask, bound the same way: an arm's
+        // The declared band count, a field of the promoted `program`.
+        // Bound alongside `bm` so an arm's band-class test folds inside a
+        // specialised trace.
+        let bands = program.bands;
+        // The ring size and its index mask, read the same way: an arm's
         // `stacksize >= cap` tier test and `& cap_mask` slot arithmetic fold
         // inside a trace specialised on them.
-        let cap = jit_cap() as usize;
+        let cap = program.cap;
         let cap_mask = cap - 1;
 
         // rpaheui/aheui/aheui.py: jit_merge_point
