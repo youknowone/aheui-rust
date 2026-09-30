@@ -1456,12 +1456,14 @@ extern "C" fn jit_storage_cmp(pool_ptr: usize, target: usize) {
 /// Cached `MAJIT_HANDOFF` flag. Elidable so a false result folds the
 /// in-loop diagnostic away instead of recording OnceLock/atomics every
 /// opcode.
+#[cfg_attr(not(feature = "diag"), allow(dead_code))]
 #[cfg_attr(feature = "jit", majit_macros::dont_look_inside_cannot_raise)]
 fn handoff_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| std::env::var_os("MAJIT_HANDOFF").is_some())
 }
 
+#[cfg_attr(not(feature = "diag"), allow(dead_code))]
 #[cfg_attr(feature = "jit", majit_macros::dont_look_inside)]
 fn maybe_log_handoff(program: &Program, pc: usize, state: &AheuiState) {
     if !handoff_enabled() {
@@ -1501,6 +1503,7 @@ fn maybe_log_handoff(program: &Program, pc: usize, state: &AheuiState) {
     }
 }
 
+#[cfg_attr(not(feature = "diag"), allow(dead_code))]
 #[cfg_attr(feature = "jit", majit_macros::dont_look_inside)]
 fn maybe_spdiag_pre_op(state: &AheuiState, op: u8) {
     let out = aheui_io::output_total_bytes();
@@ -1523,6 +1526,7 @@ fn maybe_spdiag_pre_op(state: &AheuiState, op: u8) {
     }
 }
 
+#[cfg_attr(not(feature = "diag"), allow(dead_code))]
 #[cfg_attr(feature = "jit", majit_macros::dont_look_inside)]
 fn maybe_spdiag_resume_op(pc: usize, op: u8, stackok: bool, state: &AheuiState) {
     if SPDIAG_TRACE_OPS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
@@ -2032,8 +2036,10 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         }
     }
     while pc < program.size {
-        // Handoff diagnostic (MAJIT_HANDOFF). The enabled flag is elidable
-        // so a false result folds this call out of the recorded trace.
+        // Per-opcode MAJIT_HANDOFF / MAJIT_SPDIAG diagnostics exist only in
+        // a `diag` build. The enabled flag is elidable so a false result
+        // folds this call out of the recorded trace.
+        #[cfg(feature = "diag")]
         if handoff_enabled() {
             maybe_log_handoff(program, pc, &state);
         }
@@ -2070,6 +2076,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         // `guard_value(selected)` is emitted and the loop closes through the
         // real back-edge instead of being rejected as an invalid loop.
         let op = program.get_op(pc);
+        #[cfg(feature = "diag")]
         if spdiag_enabled() {
             maybe_spdiag_pre_op(&state, op);
             maybe_spdiag_resume_op(pc, op, stackok, &state);

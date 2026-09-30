@@ -14,6 +14,7 @@ dynasm = ["jit", "majit-metainterp/dynasm"]
 cranelift = ["jit", "majit-metainterp/cranelift"]
 wasm-web = ["jit", "majit-backend-wasm/web"]
 wasm-host = ["jit", "majit-backend-wasm/host-import"]
+diag = []
 
 [dependencies]
 aheui-runtime = { path = "../aheui-runtime", default-features = false }

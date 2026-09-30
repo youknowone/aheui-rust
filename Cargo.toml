@@ -52,6 +52,8 @@ aot-cranelift = ["compaheuiler/cranelift"]
 # meaningful on wasm32; exactly one is selected by a wasm build.
 wasm-web = ["aheui-jit?/wasm-web"]
 wasm-host = ["aheui-jit?/wasm-host"]
+# Enables the per-opcode MAJIT_HANDOFF / MAJIT_SPDIAG diagnostics in the interpreter loop.
+diag = ["aheuinterpreter?/diag", "aheui-jit?/diag"]
 num-bigint = ["aheuinterpreter?/num-bigint", "aheui-jit?/num-bigint", "compaheuiler/num-bigint"]
 malachite-bigint = ["aheuinterpreter?/malachite-bigint", "aheui-jit?/malachite-bigint", "compaheuiler/malachite-bigint"]
 # compaheuiler is deliberately absent because its bigint features select AOT-generated arithmetic, not the interpreter runtime.

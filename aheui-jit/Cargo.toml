@@ -21,6 +21,7 @@ dynasm = ["aheuinterpreter/dynasm"]
 # traps the first time it tries to run a trace.
 wasm-web = ["aheuinterpreter/wasm-web"]
 wasm-host = ["aheuinterpreter/wasm-host"]
+diag = ["aheuinterpreter/diag"]
 
 [dependencies]
 aheuinterpreter = { path = "../aheuinterpreter", features = ["jit"], default-features = false }
