@@ -142,6 +142,7 @@ fn main() {
                 // The live portal is macro-generated in aheuinterpreter.
                 jit_drivers: Vec::new(),
                 helper_graphs: Vec::new(),
+                builtin_graphs: Vec::new(),
             },
         },
         // Residual fnaddrs are patched when the table is materialized
