@@ -955,12 +955,12 @@ fn banded_pool_count(program: &Program) -> usize {
     if count > VAL_QUEUE { VAL_QUEUE } else { count }
 }
 
-/// Selected-storage class, carried as a scalar virtualizable so OP_SEL can
-/// write it once from a green operand and every later arm can test the
-/// resulting Const. Stack, queue and port are 0, 1 and 2. Band pool `i` is
-/// `KIND_BAND + i` (`kind >= KIND_BAND`); `kind - KIND_BAND` is that pool.
-/// Queue and port win over band because a banded pool count may include
-/// those two indices while still skipping their rings.
+/// Selected-storage class. `aheui.py mainloop` carries `is_queue` as a
+/// local green, written only inside OP_SEL. `kind` is that local: stack,
+/// queue and port are 0, 1 and 2, and band pool `i` is `KIND_BAND + i`
+/// (`kind >= KIND_BAND`); `kind - KIND_BAND` is that pool. Queue and port
+/// win over band because a banded pool count may include those two indices
+/// while still skipping their rings.
 const KIND_STACK: usize = 0;
 const KIND_QUEUE: usize = 1;
 const KIND_PORT: usize = 2;
@@ -1002,10 +1002,6 @@ struct AheuiState {
     /// this is the depth the pool will have after the op; each arm reaches
     /// its operands at a fixed literal offset from it.
     stacksize: i64,
-    /// Stack, queue, port, or `KIND_BAND + i` for band pool `i`.
-    /// Whenever `kind >= KIND_BAND`, `selected == kind - KIND_BAND` and
-    /// `selected < bands`. Written only where `selected` is written.
-    kind: usize,
     /// `state.storage.pools[selected]` packed as `usize`; the `state_fields`
     /// block below tracks it as `ref(ListBase)`.
     selected_ref: usize,
@@ -1595,8 +1591,6 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
         // `as i64` / `as <Type>` casts at the JIT boundary (identity for i64).
         selected: int(usize),
         stacksize: int(i64),
-        // Stack / queue / port, or `KIND_BAND + i` for band pool `i`.
-        kind: int(usize),
         // The selected list's object reference. Carried in the ref register
         // bank as a genuine `InputArgRef` so it can be promoted with
         // `ref_guard_value` and passed to the monomorphic storage helpers as a
@@ -1792,16 +1786,16 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
     },
     // rpaheui/aheui/aheui.py: greens=['pc','stackok','is_queue','program'].
     //
-    // `is_queue` is a function of `selected` and changes only in OP_SEL, from
-    // the green-pc operand. `kind` carries that class: stack / queue / port,
-    // or `KIND_BAND + i` for band pool `i`. The merge point promotes
-    // `let kind = state.kind` instead of re-deriving it from the red
-    // `selected`. After the first GuardValue the vable box is a Const, so
-    // later merge points in the same trace record nothing and arm tests of
-    // `kind` fold. A band arm reads its pool index from that Const
-    // (`kind - KIND_BAND`) rather than from a second virtualizable.
-    // `bm` is pyre's own fifth green — see the module header. It binds through
-    // the same pre-merge-point walker as `kind`. `bands` and `cap` are
+    // `aheui.py mainloop` keeps `is_queue` as a local, written only inside
+    // OP_SEL. `kind` is that local (stack / queue / port, or
+    // `KIND_BAND + i` for band pool `i`): a function-scope `let mut`, not a
+    // virtualizable field and not re-derived from the red `selected`. The
+    // merge point promotes the local. After the first GuardValue it is a
+    // Const, so later merge points in the same trace record nothing and arm
+    // tests of `kind` fold. A band arm reads its pool index from that Const
+    // (`kind - KIND_BAND`). `bm` is pyre's own fifth green — see the module
+    // header. It is recomputed by a loop-head `let`, as is `stackok`.
+    // `bands` and `cap` are
     // immutable fields of the promoted `program` (`pyjitpl.py
     // execute_and_record` folds the getfield); promoting them at every merge
     // only re-guards values that cannot change for the life of the run.
@@ -1839,8 +1833,9 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
     // cannot capture the process default (tagged) before mode 0 is entered.
     aheui_runtime::value::start_in_raw_mode();
     // Function-scope greens the generated merge/green-key prelude names.
-    // The loop updates these, then `let`s the same values at the portal so
-    // the macro's binding walk and the dispatch `if bm` see one live mode.
+    // `stackok` and `bm` are shadowed by loop-head `let`s. `kind` is the
+    // local `aheui.py mainloop` carries (`is_queue`): OP_SEL assigns it,
+    // and the loop does not rebind the name.
     #[allow(unused_assignments, unused_variables)]
     let mut stackok = false;
     #[allow(unused_assignments, unused_variables)]
@@ -1944,7 +1939,6 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         depths: band_array(0i64, banded_pool_count(program)),
         selected: 0,
         stacksize: 0,
-        kind: 0,
         selected_ref: 0,
         storage_ref: 0,
     };
@@ -1975,7 +1969,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
     };
     // `selected` starts at 0, which is neither the queue nor the port.
     // Band pool 0 is `KIND_BAND` (`KIND_BAND + selected`).
-    state.kind = if 0 < arms { KIND_BAND } else { KIND_STACK };
+    kind = if 0 < arms { KIND_BAND } else { KIND_STACK };
 
     // Storage was moved into state — refresh self-referencing pointers.
     state.storage.refresh_pools();
@@ -2038,11 +2032,9 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
             maybe_log_handoff(program, pc, &state);
         }
         let mut stackok = program.get_req_size(pc) as i64 <= state.stacksize;
-        // rpaheui/aheui/aheui.py sets `is_queue = (value == VAL_QUEUE)`
-        // inside OP_SEL and carries it between SELs. `kind` (stack / queue /
-        // port, or `KIND_BAND + i` for band pool `i`) is promoted here, not
-        // re-derived from the red `selected`.
-        let kind = state.kind;
+        // `kind` is the function-scope local (`aheui.py mainloop`'s
+        // `is_queue`). Do not rebind it here: OP_SEL assigns that binding,
+        // and a loop-head `let` would shadow the write.
         // The dual-mode encoding, read once per dispatch so it reaches the
         // merge-point key. Bound here rather than hoisted out of the loop
         // because the flip has to change the key the moment it happens.
@@ -2480,7 +2472,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 } else {
                     KIND_STACK
                 };
-                state.kind = next_kind;
+                kind = next_kind;
                 // `jit_sel_get_ref(state.storage_ref, …)` indexes
                 // `pools[selected]`; the `pool_arrays` recogniser lowers it to
                 // `getarrayitem_gc_r` on the `storage_ref` base, so the loaded
@@ -2737,7 +2729,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
     let cap = cap_selected();
     let cap_mask = cap - 1;
     let selected = state.selected;
-    if state.kind >= KIND_BAND {
+    if kind >= KIND_BAND {
         if state.stacksize > 0 {
             let depth = state.stacksize as usize;
             aheui_runtime::value::val_from_raw_i64(
