@@ -966,6 +966,22 @@ const KIND_QUEUE: usize = 1;
 const KIND_PORT: usize = 2;
 const KIND_BAND: usize = 3;
 
+/// Pool class for `value` given `bands`. Queue, then port, then band
+/// `KIND_BAND + value` when `value < bands`, else stack. `aheui.py mainloop`
+/// OP_SEL writes `is_queue = value == VAL_QUEUE`; a call here from that arm
+/// would residualize, so OP_SEL keeps the same if-else as a Const class.
+fn kind_of(value: usize, bands: usize) -> usize {
+    if value == VAL_QUEUE {
+        KIND_QUEUE
+    } else if value == VAL_PORT {
+        KIND_PORT
+    } else if value < bands {
+        KIND_BAND + value
+    } else {
+        KIND_STACK
+    }
+}
+
 /// Trace-time state for the Aheui JIT: the reds `mainloop` carries.
 ///
 /// `aheui.py` keeps them as `stacksize`, `storage` and `selected`, where
@@ -2726,9 +2742,13 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
 
     // A banded pool's top word lives in `vals`; every other pool keeps its
     // whole count in the chain, which `selected_dispatch` pops.
+    // `aheui.py mainloop` after the loop: `if len(selected) > 0: return
+    // selected.pop()`. That reads the red `selected` storage, never the
+    // green `is_queue`. Recompute the class from `state.selected`.
     let cap = cap_selected();
     let cap_mask = cap - 1;
     let selected = state.selected;
+    let kind = kind_of(selected, program.bands);
     if kind >= KIND_BAND {
         if state.stacksize > 0 {
             let depth = state.stacksize as usize;
