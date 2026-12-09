@@ -6,8 +6,6 @@ use majit_metainterp::EmbeddedJitCodeTable;
 use majit_metainterp::JitCode as RuntimeJitCode;
 use majit_translate::jitcode::{BhDescr, JitCode};
 
-use aheui_runtime::storage::linkedlist::Node;
-
 fn artifacts() -> &'static majit_translate::artifacts::EmbeddedArtifacts {
     static ARTIFACTS: OnceLock<majit_translate::artifacts::EmbeddedArtifacts> = OnceLock::new();
     ARTIFACTS.get_or_init(|| {
@@ -34,12 +32,6 @@ fn load_symbolic_fnaddr_paths() -> Vec<(i64, String)> {
 
 pub fn prebuild_pipeline_liveness(assembler: &mut majit_metainterp::Assembler) {
     assembler.prepend_embedded_liveness(&artifacts().liveness);
-}
-
-// Residual shims use i64 even for pointers: wasm32's pointer-sized argument
-// would not match the compiled trace's word-ABI call_indirect signature.
-extern "C" fn linked_list_free_node(node: i64) {
-    aheui_runtime::storage::free_node(node as usize as *mut Node);
 }
 
 // `aheui_runtime::band`'s six escapes. The band helpers reach `val_*` only
@@ -77,42 +69,42 @@ extern "C" fn floor_mod_i64(a: i64, b: i64) -> i64 {
     aheui_runtime::value::floor_mod_i64(a, b)
 }
 
-fn runtime_fnaddr_bindings() -> [(&'static str, i64); 9] {
+fn runtime_fnaddr_bindings() -> [(&'static str, i64); 8] {
+    // `CallPath.canonical_key` strips the local-crate root (`strip_alias_crate_prefix`,
+    // `bookkeeper.py Bookkeeper.getdesc`): the artefact records `value::floor_div_i64`,
+    // not `aheui_runtime::value::floor_div_i64`. `materialize_with_symbolic_fnaddrs`
+    // matches the recorded path exactly.
     [
         (
-            "aheui_runtime::value::floor_div_i64",
+            "value::floor_div_i64",
             floor_div_i64 as *const () as usize as i64,
         ),
         (
-            "aheui_runtime::value::floor_mod_i64",
+            "value::floor_mod_i64",
             floor_mod_i64 as *const () as usize as i64,
         ),
         (
-            "aheui_runtime::storage::free_node",
-            linked_list_free_node as *const () as usize as i64,
-        ),
-        (
-            "aheui_runtime::band::promote_add",
+            "band::promote_add",
             band_promote_add as *const () as usize as i64,
         ),
         (
-            "aheui_runtime::band::promote_sub",
+            "band::promote_sub",
             band_promote_sub as *const () as usize as i64,
         ),
         (
-            "aheui_runtime::band::promote_mul",
+            "band::promote_mul",
             band_promote_mul as *const () as usize as i64,
         ),
         (
-            "aheui_runtime::band::promote_div",
+            "band::promote_div",
             band_promote_div as *const () as usize as i64,
         ),
         (
-            "aheui_runtime::band::promote_mod",
+            "band::promote_mod",
             band_promote_mod as *const () as usize as i64,
         ),
         (
-            "aheui_runtime::band::compare_ge",
+            "band::compare_ge",
             band_compare_ge as *const () as usize as i64,
         ),
     ]
@@ -197,12 +189,12 @@ mod tests {
             );
         }
         for escape in [
-            "aheui_runtime::band::promote_add",
-            "aheui_runtime::band::promote_sub",
-            "aheui_runtime::band::promote_mul",
-            "aheui_runtime::band::promote_div",
-            "aheui_runtime::band::promote_mod",
-            "aheui_runtime::band::compare_ge",
+            "band::promote_add",
+            "band::promote_sub",
+            "band::promote_mul",
+            "band::promote_div",
+            "band::promote_mod",
+            "band::compare_ge",
         ] {
             assert!(
                 symbolic.iter().any(|(_, path)| path == escape),

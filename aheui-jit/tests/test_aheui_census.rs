@@ -56,6 +56,7 @@ fn driver(portal: &[&str], greens: &[&str], reds: &[&str]) -> JitDriverSpec {
         virtualizables: Vec::new(),
         red_types: Vec::new(),
         split_portal: false,
+        extends: None,
     }
 }
 
@@ -87,7 +88,7 @@ fn run_census(label: &str, driver: JitDriverSpec) {
             &[],
             &config,
             None,
-            &|_, _| None,
+            &|_, _, _| None,
             &[],
             HostStaticAddrs::default(),
         )

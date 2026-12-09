@@ -284,10 +284,19 @@ mod bigint_gc {
             let tid = if majit_gc::gc_sync::is_initialized() {
                 // `gc_op` hands the closure a concrete `&mut MiniMarkGC`; the
                 // unsizing to `&mut dyn GcAllocator` happens at the call.
-                majit_gc::gc_sync::gc_op(|gc| register_bigint_type(gc))
+                majit_gc::gc_sync::gc_op(|gc| {
+                    let tid = register_bigint_type(gc);
+                    // `opencoder.py` `Trace._ops`: registered on the collector the trace buffers allocate from.
+                    #[cfg(feature = "jit")]
+                    majit_metainterp::opencoder::register_trace_ops_gc_type(gc);
+                    tid
+                })
             } else {
                 let mut gc = MiniMarkGC::new();
                 let tid = register_bigint_type(&mut gc);
+                // `opencoder.py` `Trace._ops`: registered on the collector the trace buffers allocate from.
+                #[cfg(feature = "jit")]
+                majit_metainterp::opencoder::register_trace_ops_gc_type(&mut gc);
                 majit_gc::gc_sync::store_singleton(Box::new(gc));
                 tid
             };
@@ -594,6 +603,7 @@ impl majit_metainterp::resume::BlackholeAllocator for AheuiBlackholeAllocator {
                 descr_info.offset,
                 descr_info.field_size,
                 value,
+                false,
             )
         };
     }
@@ -611,6 +621,7 @@ impl majit_metainterp::resume::BlackholeAllocator for AheuiBlackholeAllocator {
                 struct_ptr as usize,
                 descr_info.offset,
                 value as usize,
+                false,
             )
         };
     }

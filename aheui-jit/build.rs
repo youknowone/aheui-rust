@@ -160,13 +160,10 @@ fn main() {
     }
 
     // aheui drives the JIT from the `#[jit_interp]` proc macro, not from
-    // the pyre-oriented trace helpers. The `Minimal` flavor emits only
-    // the generic metadata tables so the included file compiles without
-    // `pyre_object` / `pyre_interpreter` in scope.
-    let code = majit_translate::generate_trace_code_from_pipeline_with_flavor(
-        &pipeline,
-        majit_translate::CodegenFlavor::Minimal,
-    );
+    // the pyre-oriented trace helpers. The generated file holds only the
+    // generic metadata tables, so it compiles without `pyre_object` /
+    // `pyre_interpreter` in scope.
+    let code = majit_translate::generate_trace_code_from_pipeline(&pipeline);
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
     std::fs::write(format!("{out_dir}/jit_trace_gen.rs"), &code).unwrap();
