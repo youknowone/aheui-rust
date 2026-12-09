@@ -1,0 +1,17 @@
+exit=0
+op.GcLoadIndexedI=1
+op.GcStore=1
+op.GuardNoOverflow=1
+op.GuardValue=3
+op.IntAdd=1
+op.IntAddOvf=1
+op.IntAnd=1
+op.IntGe=1
+op.IntLe=1
+op.IntLshift=1
+op.IntSub=1
+op.Jump=1
+op.Label=1
+out_bytes=3
+total_ops=15
+traces=1
