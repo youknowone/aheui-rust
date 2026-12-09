@@ -9,7 +9,6 @@ use std::sync::{Arc, OnceLock};
 pub struct Artifacts {
     pub jitcode: fn(&str) -> Option<Arc<majit_metainterp::JitCode>>,
     pub prebuild_liveness: fn(&mut majit_metainterp::Assembler),
-    pub word_abi_fnaddrs: fn() -> Vec<i64>,
 }
 
 static ARTIFACTS: OnceLock<&'static Artifacts> = OnceLock::new();

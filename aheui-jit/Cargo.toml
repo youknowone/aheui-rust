@@ -26,13 +26,16 @@ diag = ["aheuinterpreter/diag"]
 [dependencies]
 aheuinterpreter = { path = "../aheuinterpreter", features = ["jit"], default-features = false }
 aheui-runtime = { path = "../aheui-runtime", features = ["jit"], default-features = false }
+bincode = "1.3"
 majit-ir = { workspace = true }
+majit-jitcode = { workspace = true }
 majit-metainterp = { workspace = true }
-majit-translate = { workspace = true }
 
 [dev-dependencies]
 ahsembler = { path = "../ahsembler" }
 majit-macros = { workspace = true }
+majit-translate = { workspace = true }
 
 [build-dependencies]
+bincode = "1.3"
 majit-translate = { workspace = true }

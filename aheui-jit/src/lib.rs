@@ -7,7 +7,6 @@ include!(concat!(env!("OUT_DIR"), "/jit_trace_gen.rs"));
 static ARTIFACTS: aheuinterpreter::jit::Artifacts = aheuinterpreter::jit::Artifacts {
     jitcode: jit::jitcode_runtime::pipeline_jitcode_by_name,
     prebuild_liveness: jit::jitcode_runtime::prebuild_pipeline_liveness,
-    word_abi_fnaddrs: jit::jitcode_runtime::word_abi_fnaddrs,
 };
 
 pub fn init_gc_subsystem() {

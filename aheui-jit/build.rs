@@ -170,11 +170,48 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     std::fs::write(format!("{out_dir}/jit_trace_gen.rs"), &code).unwrap();
 
-    let artifacts = majit_translate::artifacts::EmbeddedArtifacts::from_pipeline(&pipeline)
-        .expect("encode Aheui pipeline artifacts");
+    // The translator stays in this build script. The product binary only
+    // embeds the decoded tables (`JitCodeIndex` validates bodies on load).
+    let mut paths = vec![None; pipeline.jitcodes.len()];
+    for (path, jitcode) in &pipeline.jitcodes_by_path {
+        paths[jitcode.index()] = Some(path.clone());
+    }
+    let alias_groups = if pipeline.jitcode_alias_paths.len() == pipeline.jitcodes.len() {
+        pipeline.jitcode_alias_paths.clone()
+    } else {
+        Vec::new()
+    };
+    let reachable = majit_translate::artifacts::reachable_symbolic_residual_table(
+        &pipeline.jitcodes,
+        &pipeline.descrs,
+    );
+    let (index, jitcodes_bin) = majit_translate::artifacts::JitCodeIndex::encode(
+        &pipeline.jitcodes,
+        paths,
+        alias_groups,
+        reachable,
+        pipeline.inherited_trait_defaults.clone(),
+    )
+    .expect("encode Aheui JitCode archive");
+    std::fs::write(format!("{out_dir}/jitcodes.bin"), &jitcodes_bin).unwrap();
     std::fs::write(
-        format!("{out_dir}/jitcode_artifacts.bin"),
-        artifacts.encode().unwrap(),
+        format!("{out_dir}/jitcodes_index.bin"),
+        bincode::serialize(&index).expect("encode Aheui JitCode index"),
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{out_dir}/descrs.bin"),
+        bincode::serialize(&pipeline.descrs).expect("encode Aheui descriptors"),
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{out_dir}/liveness.bin"),
+        bincode::serialize(&pipeline.all_liveness).expect("encode Aheui liveness"),
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{out_dir}/symbolic_fnaddr_paths.bin"),
+        bincode::serialize(&pipeline.symbolic_fnaddr_paths).expect("encode Aheui symbolic fnaddrs"),
     )
     .unwrap();
 

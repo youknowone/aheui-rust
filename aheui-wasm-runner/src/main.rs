@@ -13,6 +13,8 @@
 //!   * `jit_execute_wasm` — call a published trace by that index.
 //!   * `jit_call_host` — perform a residual call on the guest's behalf,
 //!     reflecting the callee's real wasm signature.
+//!   * `env.jit_func_sig` — packed wasm type of a guest table slot, so a
+//!     compiled trace can call a residual without reflecting through the host.
 //!
 //! The guest must therefore export `memory` and `__indirect_function_table`,
 //! and its table must be growable:
@@ -32,7 +34,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use wasmtime::{Caller, Config, Engine, Error, Func, Linker, Module, Result, Store};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
-use wasmtime_wasi::{DirPerms, FilePerms, WasiCtxBuilder};
+use wasmtime_wasi::{FsPerms, WasiCtxBuilder};
 
 /// Per-store host state shared by every import callback.
 struct Host {
@@ -281,7 +283,7 @@ fn run(module_path: &Path, dirs: &[DirMapping], guest_args: &[String]) -> Result
     }
     for d in dirs {
         builder
-            .preopened_dir(&d.host, &d.guest, DirPerms::all(), FilePerms::all())
+            .preopened_dir(&d.host, &d.guest, FsPerms::ReadWrite)
             .map_err(|e| Error::msg(format!("preopen {} as {}: {e}", d.host.display(), d.guest)))?;
     }
     let mut store = Store::new(&engine, Host::new(builder.build_p1()));
@@ -426,6 +428,13 @@ fn add_majit_host(linker: &mut Linker<Host>) -> Result<()> {
             if let Err(e) = jit_call_trampoline(&mut caller, frame_ptr, CALL_RESULT_OFS as u32) {
                 eprintln!("[jit_call_host] {e:?}");
             }
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "jit_func_sig",
+        |mut caller: Caller<'_, Host>, slot: i32| -> i64 {
+            majit_backend_wasm_host::jit_func_sig_of_slot(&mut caller, slot)
         },
     )?;
     Ok(())

@@ -2,36 +2,55 @@
 
 use std::sync::{Arc, OnceLock};
 
+use majit_jitcode::artifacts::JitCodeIndex;
+use majit_jitcode::jitcode::{BhDescr, JitCode};
 use majit_metainterp::EmbeddedJitCodeTable;
 use majit_metainterp::JitCode as RuntimeJitCode;
-use majit_translate::jitcode::{BhDescr, JitCode};
 
-fn artifacts() -> &'static majit_translate::artifacts::EmbeddedArtifacts {
-    static ARTIFACTS: OnceLock<majit_translate::artifacts::EmbeddedArtifacts> = OnceLock::new();
-    ARTIFACTS.get_or_init(|| {
-        majit_translate::artifacts::EmbeddedArtifacts::decode(include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/jitcode_artifacts.bin"
-        )))
-        .expect("aheui JitCode artifacts")
+const JITCODES_INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jitcodes_index.bin"));
+const JITCODES_BODIES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jitcodes.bin"));
+const DESCRS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descrs.bin"));
+const LIVENESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/liveness.bin"));
+const SYMBOLIC_FNADDR_PATHS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/symbolic_fnaddr_paths.bin"));
+
+fn jitcode_index() -> &'static JitCodeIndex {
+    static INDEX: OnceLock<JitCodeIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        JitCodeIndex::decode(JITCODES_INDEX, JITCODES_BODIES).expect("aheui JitCode index")
     })
 }
 
 fn load_pipeline_jitcodes() -> Vec<Arc<JitCode>> {
-    artifacts().jitcodes().expect("aheui JitCodes")
+    let index = jitcode_index();
+    (0..index.names.len())
+        .map(|i| index.load(JITCODES_BODIES, i).expect("aheui JitCode"))
+        .collect()
 }
 
 fn load_pipeline_descrs() -> Vec<BhDescr> {
-    artifacts().descrs().expect("aheui descriptors")
+    bincode::deserialize(DESCRS).expect("aheui descriptors")
+}
+
+fn symbolic_fnaddr_paths() -> &'static [(i64, String)] {
+    static PATHS: OnceLock<Vec<(i64, String)>> = OnceLock::new();
+    PATHS.get_or_init(|| {
+        bincode::deserialize(SYMBOLIC_FNADDR_PATHS).expect("aheui symbolic fnaddrs")
+    })
 }
 
 #[cfg(test)]
 fn load_symbolic_fnaddr_paths() -> Vec<(i64, String)> {
-    artifacts().symbolic_fnaddrs.clone()
+    symbolic_fnaddr_paths().to_vec()
+}
+
+fn pipeline_liveness() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| bincode::deserialize(LIVENESS).expect("aheui liveness"))
 }
 
 pub fn prebuild_pipeline_liveness(assembler: &mut majit_metainterp::Assembler) {
-    assembler.prepend_embedded_liveness(&artifacts().liveness);
+    assembler.prepend_embedded_liveness(pipeline_liveness());
 }
 
 // `aheui_runtime::band`'s six escapes. The band helpers reach `val_*` only
@@ -110,22 +129,6 @@ fn runtime_fnaddr_bindings() -> [(&'static str, i64); 8] {
     ]
 }
 
-/// Addresses of every pipeline binding, for the backend's vouched
-/// residual-call list.
-///
-/// The whole table is word-spelled by construction: each shim above takes and
-/// returns `i64` and casts at its own boundary, the two blackhole helpers are
-/// `(i64, i64) -> i64`, and so are the band escapes. A compiled trace may
-/// therefore call any of them with the type its call descr implies, instead of
-/// going out to a host that reflects the callee's declared type first.
-pub fn word_abi_fnaddrs() -> Vec<i64> {
-    runtime_fnaddr_bindings()
-        .iter()
-        .chain(EmbeddedJitCodeTable::builtin_fnaddrs().iter())
-        .map(|(_, addr)| *addr)
-        .collect()
-}
-
 /// The materialized table, built once.
 ///
 /// Materializing per lookup would hand out a different `Arc` each call for the
@@ -144,7 +147,7 @@ fn pipeline_table() -> &'static EmbeddedJitCodeTable {
         let table = EmbeddedJitCodeTable::materialize_with_symbolic_fnaddrs(
             &load_pipeline_jitcodes(),
             load_pipeline_descrs(),
-            &artifacts().symbolic_fnaddrs,
+            symbolic_fnaddr_paths(),
             &bindings,
         );
         table.install_as_global_pool();

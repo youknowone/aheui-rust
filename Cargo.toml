@@ -31,6 +31,7 @@ majit-macros = { git = "https://github.com/youknowone/pyre", rev = "88756ad98184
 majit-metainterp = { git = "https://github.com/youknowone/pyre", rev = "88756ad981847dff3d856b4d5b56c770e836f8f1" }
 majit-rlib = { git = "https://github.com/youknowone/pyre", rev = "88756ad981847dff3d856b4d5b56c770e836f8f1" }
 majit-gc = { git = "https://github.com/youknowone/pyre", rev = "88756ad981847dff3d856b4d5b56c770e836f8f1" }
+majit-jitcode = { git = "https://github.com/youknowone/pyre", rev = "88756ad981847dff3d856b4d5b56c770e836f8f1" }
 majit-translate = { git = "https://github.com/youknowone/pyre", rev = "88756ad981847dff3d856b4d5b56c770e836f8f1" }
 majit-backend = { git = "https://github.com/youknowone/pyre", rev = "88756ad981847dff3d856b4d5b56c770e836f8f1" }
 majit-backend-cranelift = { git = "https://github.com/youknowone/pyre", rev = "88756ad981847dff3d856b4d5b56c770e836f8f1" }

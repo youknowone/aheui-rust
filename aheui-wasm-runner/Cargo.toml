@@ -13,17 +13,17 @@ path = "src/main.rs"
 majit-backend-wasm-host = { workspace = true }
 # wasmtime vendors its own error type (`wasmtime::Error`) and re-exports a
 # `Context` trait, so the runner needs no separate `anyhow` dependency.
-wasmtime = "47"
+wasmtime = "50"
 # The guest is a `wasm32-wasip1` command: it reads its program from a preopened
 # directory, writes to stdout, and reads `MAJIT_*` knobs out of the environment.
-wasmtime-wasi = "47"
+wasmtime-wasi = "50"
 # Disassemble a trace module to WAT — on a failed compile, and on demand for
 # every trace. Pinned to the version wasmtime already resolves in the lockfile.
-wasmprinter = "0.248"
+wasmprinter = "0.261"
 # Resolve a guest function-table slot to its symbol, so a dumped trace's
 # `call_indirect` targets read as names rather than as table indices. Pinned to
 # the version wasmtime already resolves in the lockfile, as wasmprinter is.
-wasmparser = "0.248"
+wasmparser = "0.261"
 # Render a resolved symbol the way the codebase cites one rather than as its
 # v0 mangling. Already in the lockfile as a wasmtime backtrace dependency.
 rustc-demangle = "0.1"
