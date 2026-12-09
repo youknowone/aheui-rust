@@ -1,9 +1,9 @@
 //! `OP_BRZ` must decide the branch from the value it popped, on a queue.
 //!
 //! The two storages take different paths through that arm: the stack pop is
-//! hand-inlined (head/next/size stores plus `jit_free_node`), the queue pop is
-//! `lj::queue_pop`. Only the zero test is shared — one comparison on the popped
-//! `Val` — and the two halves lower separately.
+//! the inlined array helper, the queue pop is `lj::queue_pop`. Only the zero
+//! test is shared — one comparison on the popped `Val` — and the two halves
+//! lower separately.
 //!
 //! The program discriminates three ways through the value `mainloop` returns:
 //!

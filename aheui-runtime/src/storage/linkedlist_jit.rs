@@ -459,27 +459,6 @@ pub fn stack_cmp(stack: usize) {
     stack.size = i1;
 }
 
-// JIT-callable wrappers for node allocation and value arithmetic.
-//
-// These expose the storage nursery and value arithmetic to the JIT's
-// field-level IR path.  `alloc_node_jit` / `free_node_jit` use `usize`
-// (Ref-bank) for node pointers; `val_*_jit` use `i64` (Int-bank) for
-// Val, matching the JIT's register banks.
-
-/// Allocate a Node from the shared node nursery.
-/// JIT type: `(Val value, usize next) -> usize new_node`.
-#[inline(always)]
-pub fn alloc_node_jit(value: Val, next: usize) -> usize {
-    super::alloc_node(value, next as *mut super::linkedlist::Node) as usize
-}
-
-/// Return a Node to the nursery free list.
-/// JIT type: `(usize node) -> void`.
-#[inline(always)]
-pub fn free_node_jit(node: usize) {
-    super::free_node(node as *mut super::linkedlist::Node)
-}
-
 /// `val_ge` wrapper returning Val (0 or 1) instead of bool.
 /// JIT type: `(Val, Val) -> Val`.
 #[inline(always)]
@@ -1428,7 +1407,6 @@ mod tests {
 
     #[test]
     fn stack_push_pop_roundtrip() {
-        let _lock = crate::storage::nursery_test_lock();
         let mut s = Stack::new();
         let p = &mut s as *mut Stack as usize;
         stack_push(p, val_from_i32(1));
@@ -1441,7 +1419,6 @@ mod tests {
 
     #[test]
     fn stack_arith_dispatches_through_pointer() {
-        let _lock = crate::storage::nursery_test_lock();
         let mut s = Stack::new();
         let p = &mut s as *mut Stack as usize;
         stack_push(p, val_from_i32(7));
@@ -1453,7 +1430,6 @@ mod tests {
 
     #[test]
     fn queue_push_pop_fifo_order() {
-        let _lock = crate::storage::nursery_test_lock();
         let mut q = Queue::new();
         let p = &mut q as *mut Queue as usize;
         queue_push(p, val_from_i32(1));
@@ -1466,7 +1442,6 @@ mod tests {
 
     #[test]
     fn queue_add_pushes_sum_to_back() {
-        let _lock = crate::storage::nursery_test_lock();
         let mut q = Queue::new();
         let p = &mut q as *mut Queue as usize;
         queue_push(p, val_from_i32(7));

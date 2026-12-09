@@ -17,619 +17,37 @@ fn val_bits(value: Val) -> u64 {
     unsafe { std::mem::transmute_copy(&value) }
 }
 
-// Legacy headerless Node collector. Unlike rpaheui's ordinary GC Nodes,
-// this owns a separate heap and forwarding bitmap. Replacing it with majit's
-// typed GC also requires rooting pointer-bearing Val words across JIT resume.
-
-/// Number of `Node` slots per nursery chunk (256K nodes ≈ 4MB at 16 bytes each).
-const NURSERY_SIZE: usize = 256 * 1024;
-
-/// Max nursery chunks: 64 chunks × 4MB = 256MB.
-const MAX_NURSERY_CHUNKS: usize = 64;
-
-/// Chunk limit, overridable via `AHEUI_NURSERY_CHUNKS` (analog of
-/// `PYPY_GC_NURSERY` sizing) to run programs that outgrow the 256MB default.
-/// Read once; defaults to `MAX_NURSERY_CHUNKS`.
-fn max_nursery_chunks() -> usize {
-    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("AHEUI_NURSERY_CHUNKS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(MAX_NURSERY_CHUNKS)
-    })
-}
-
-/// Whether the `AHEUI_GC_LOG` diagnostics are on. Read once: the allocation
-/// path consults this per node, and `std::env::var_os` scans the environment
-/// on every call.
-fn gc_log_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("AHEUI_GC_LOG").is_some())
-}
-
-/// Whether to skip forwarding the JIT-held node roots that
-/// [`NODE_ROOT_WALK_HOOK`] reports, leaving in-flight nodes to be collected.
+/// Interpreter hook that allocates a `Node` on MiniMark.
 ///
-/// This is the arming control for the other GC diagnostics. `AHEUI_GC_POISON`,
-/// `AHEUI_GC_QUARANTINE`, `AHEUI_CHECK_CHAINS` and the program's own output all
-/// report the same "no fault" whether the root walk is complete or the program
-/// simply never depended on it, so none of them can tell a working root walk
-/// from an oracle that stopped grading one. With this set the run must diverge;
-/// an oracle that stays green under it is measuring nothing.
+/// rpaheui's `linkedlist.py` `Node` is a framework-GC object. Every
+/// allocation goes through the collector; there is no Box path.
+pub type NodeAllocHook = fn(Val, *mut linkedlist::Node) -> *mut linkedlist::Node;
+
+static NODE_ALLOC_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+pub fn register_node_alloc_hook(hook: NodeAllocHook) {
+    NODE_ALLOC_HOOK.store(hook as usize, Ordering::Relaxed);
+}
+
+/// Allocate a `Node` as a typed MiniMark nursery object.
 ///
-/// Read once for the same reason as [`gc_log_enabled`]: the root walk consults
-/// it per reported slot.
-fn drop_jit_roots() -> bool {
-    static DROP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DROP.get_or_init(|| std::env::var_os("AHEUI_GC_DROP_JIT_ROOTS").is_some())
+/// The MiniMark hook must already be installed (`rpaheui` always has its
+/// GC). A build that cannot reach the collector must not allocate Nodes.
+#[inline(always)]
+pub fn alloc_node(value: Val, next: *mut linkedlist::Node) -> *mut linkedlist::Node {
+    let hook = NODE_ALLOC_HOOK.load(Ordering::Relaxed);
+    if hook == 0 {
+        panic!("alloc_node: MiniMark is not initialised (rpaheui always has its GC)");
+    }
+    let hook: NodeAllocHook = unsafe { std::mem::transmute(hook) };
+    hook(value, next)
 }
 
-/// Perform at most this many copying collections, then fall back to growing.
-/// Bisecting it names the first collection after which a run diverges, which
-/// separates "the collector corrupts state" from "collection timing exposes
-/// something else". Unset = unlimited.
-fn max_collects() -> usize {
-    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("AHEUI_GC_MAX_COLLECTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(usize::MAX)
-    })
-}
-
-/// When `AHEUI_GC_DISABLE` is set, the nursery grows monotonically instead of
-/// running the moving collection (analog of `gc.disable()`); the bump allocator
-/// never evacuates, so `Node` addresses stay stable for the whole run. Read
-/// once; defaults to collection enabled.
-fn gc_disabled() -> bool {
-    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DISABLED.get_or_init(|| std::env::var_os("AHEUI_GC_DISABLE").is_some())
-}
-
-struct Nursery {
-    free: *mut linkedlist::Node,      // bump pointer — next slot to allocate
-    end: *mut linkedlist::Node,       // one past the last slot in current chunk
-    free_list: *mut linkedlist::Node, // singly-linked free list of popped nodes
-    chunk_count: usize,               // number of allocated chunks (safety limit)
-    chunks: Vec<*mut linkedlist::Node>, // base pointer of every allocated chunk
-    spare_chunk: *mut linkedlist::Node, // to-space for the next copying collect
-    quarantined: Vec<*mut linkedlist::Node>, // diagnostic: retained from-space
-    collected: bool,                  // a copying collection has run at least once
-    collect_count: usize,             // collections performed (see `max_collects`)
-    /// `chunks` as `(start, end)` byte ranges, sorted by start, so membership
-    /// is a binary search. `free_node` asks on every pop, and under
-    /// `--no-jit` / `AHEUI_GC_DISABLE` nothing is ever retired so `chunks`
-    /// grows to dozens — a linear scan there is a hot-path regression.
-    chunk_ranges: Vec<(usize, usize)>,
-    /// The sole chunk's byte range when `chunks` holds exactly one, and a
-    /// zero-width one for any other count.
-    ///
-    /// Published to the JIT-emitted inline deallocator, which pushes a cell
-    /// onto `free_list` only after an unsigned `addr - base < width` test: a
-    /// zero width fails that test for every address, so a nursery that has
-    /// grown or is mid-collection routes every release back to [`free_node`],
-    /// whose `owns` search answers for all of `chunks`.
-    recycle_window: RecycleWindow,
-}
-
-/// The byte range an inline deallocator may recycle a node from, laid out so
-/// one published address names both words.
-#[repr(C)]
-struct RecycleWindow {
-    base: usize,
-    width: usize,
-}
-
-impl Nursery {
-    const fn uninit() -> Self {
-        Nursery {
-            free: std::ptr::null_mut(),
-            end: std::ptr::null_mut(),
-            free_list: std::ptr::null_mut(),
-            chunk_count: 0,
-            chunks: Vec::new(),
-            spare_chunk: std::ptr::null_mut(),
-            quarantined: Vec::new(),
-            collected: false,
-            collect_count: 0,
-            chunk_ranges: Vec::new(),
-            recycle_window: RecycleWindow { base: 0, width: 0 },
-        }
-    }
-
-    fn init(&mut self) {
-        self.grow();
-    }
-
-    #[inline(always)]
-    fn alloc(&mut self, value: Val, next: *mut linkedlist::Node) -> *mut linkedlist::Node {
-        let mut next = next;
-        // When the free list is empty and the current chunk is exhausted,
-        // evacuate live nodes into to-space before growing. Interpreter
-        // pops still reuse `free_list`; collection discards it because the
-        // moving collector builds a compact current chunk set instead.
-        if self.free_list.is_null() && self.free >= self.end {
-            // `next` is the node being linked as the new node's successor — the
-            // current top of the selected chain. It is live but may be held
-            // only in a register (its `setfield(head)` not yet committed to
-            // memory), so pass it as an extra root so `collect` forwards it
-            // and the chain hanging off it.
-            if !gc_disabled() {
-                gc_log_check_chains("before");
-                self.collect(&mut next);
-                gc_log_check_chains("after");
-            }
-            if self.free_list.is_null() && self.free >= self.end {
-                self.grow();
-            }
-        }
-        self.take_node(value, next)
-    }
-
-    /// [`Self::alloc`] for a caller that cannot survive a collection: grow
-    /// instead of evacuating.
-    ///
-    /// The metainterp's jitcode tracer runs `BC_NEW` for a `Node` while raw
-    /// node pointers sit in its own register bank — the chain head an earlier
-    /// `getfield` read, which the `setfield` after the `new` links up. That
-    /// bank is in no root set, and unlike [`Self::alloc`] there is no `next`
-    /// to pass as a keep root, so a moving collection here would leave the
-    /// tracer holding from-space addresses.
-    #[inline(always)]
-    fn alloc_no_collect(
-        &mut self,
-        value: Val,
-        next: *mut linkedlist::Node,
-    ) -> *mut linkedlist::Node {
-        if self.free_list.is_null() && self.free >= self.end {
-            self.grow();
-        }
-        self.take_node(value, next)
-    }
-
-    /// Hand out a node from the free list, else from the bump region. The
-    /// caller guarantees one of the two has room.
-    #[inline(always)]
-    fn take_node(&mut self, value: Val, next: *mut linkedlist::Node) -> *mut linkedlist::Node {
-        if !self.free_list.is_null() {
-            let node = self.free_list;
-            unsafe {
-                self.free_list = (*node).next;
-                (*node).value = value;
-                (*node).next = next;
-            }
-            self.debug_check_allocated(node, "free_list");
-            return node;
-        }
-        let node = self.free;
-        unsafe {
-            (*node).value = value;
-            (*node).next = next;
-            self.free = node.add(1);
-        }
-        self.debug_check_allocated(node, "bump");
-        node
-    }
-
-    /// Report an allocation that fell outside every live chunk. The collector
-    /// only recognizes nodes inside `chunks`, so a node handed out from
-    /// anywhere else is invisible to it: `forward_root` refuses to trace
-    /// through it and the link past it survives a collection unforwarded.
-    #[inline(always)]
-    fn debug_check_allocated(&self, node: *mut linkedlist::Node, source: &str) {
-        if !gc_log_enabled() {
-            return;
-        }
-        if !self.owns(node) {
-            let spare = Self::chunk_byte_offset(std::slice::from_ref(&self.spare_chunk), node);
-            eprintln!(
-                "@@@GC   ALLOC-OUTSIDE-CHUNKS source={source} node={node:?} spare={}",
-                spare.is_some()
-            );
-        }
-    }
-
-    #[inline(always)]
-    fn free_node(&mut self, node: *mut linkedlist::Node) {
-        if node.is_null() {
-            return;
-        }
-        // Never recycle a retired from-space address or a foreign allocation.
-        // Membership uses the complete live chunk set, even before collection.
-        if !self.owns(node) {
-            if gc_log_enabled() {
-                static ONCE: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !ONCE.swap(true, Ordering::Relaxed) {
-                    eprintln!(
-                        "@@@GC   FREE-OUTSIDE-CHUNKS node={node:?} collected={}\n{}",
-                        self.collected,
-                        std::backtrace::Backtrace::force_capture()
-                    );
-                }
-            }
-            return;
-        }
-        unsafe {
-            (*node).next = self.free_list;
-        }
-        self.free_list = node;
-    }
-
-    /// Re-derive [`Self::chunk_ranges`] after any change to `chunks`.
-    fn rebuild_chunk_ranges(&mut self) {
-        self.chunk_ranges.clear();
-        self.chunk_ranges.extend(
-            self.chunks
-                .iter()
-                .map(|&b| (b as usize, b as usize + NURSERY_SIZE * NODE_SIZE)),
-        );
-        self.chunk_ranges.sort_unstable();
-        if self.chunk_ranges.len() == 1 {
-            self.recycle_window.base = self.chunk_ranges[0].0;
-            self.recycle_window.width = self.chunk_ranges[0].1 - self.chunk_ranges[0].0;
-        } else {
-            self.recycle_window.base = 0;
-            self.recycle_window.width = 0;
-        }
-    }
-
-    /// Whether `node` lies in a chunk the collector currently owns.
-    #[inline(always)]
-    fn owns(&self, node: *mut linkedlist::Node) -> bool {
-        let addr = node as usize;
-        let at = self
-            .chunk_ranges
-            .partition_point(|&(start, _)| start <= addr);
-        at > 0 && addr < self.chunk_ranges[at - 1].1
-    }
-
-    #[cold]
-    fn grow(&mut self) {
-        let base = self.allocate_chunk();
-        self.chunks.push(base);
-        self.rebuild_chunk_ranges();
-        self.free = base;
-        self.end = unsafe { base.add(NURSERY_SIZE) };
-    }
-
-    fn allocate_chunk(&mut self) -> *mut linkedlist::Node {
-        let limit = max_nursery_chunks();
-        self.chunk_count += 1;
-        if self.chunk_count > limit {
-            eprintln!(
-                "[nursery] allocation limit reached ({} chunks × {}KB = {}MB)",
-                limit,
-                NURSERY_SIZE * std::mem::size_of::<linkedlist::Node>() / 1024,
-                limit * NURSERY_SIZE * std::mem::size_of::<linkedlist::Node>() / (1024 * 1024),
-            );
-            std::process::exit(99);
-        }
-        let layout = std::alloc::Layout::array::<linkedlist::Node>(NURSERY_SIZE).unwrap();
-        let base = unsafe { std::alloc::alloc(layout) as *mut linkedlist::Node };
-        assert!(!base.is_null(), "nursery allocation failed");
-        base
-    }
-
-    fn release_chunk(&mut self, base: *mut linkedlist::Node) {
-        if base.is_null() {
-            return;
-        }
-        let layout = std::alloc::Layout::array::<linkedlist::Node>(NURSERY_SIZE).unwrap();
-        unsafe { std::alloc::dealloc(base as *mut u8, layout) };
-        self.chunk_count -= 1;
-    }
-
-    #[cfg(test)]
-    fn reset_for_test(&mut self) {
-        let layout = std::alloc::Layout::array::<linkedlist::Node>(NURSERY_SIZE).unwrap();
-        for chunk in self.chunks.drain(..) {
-            unsafe { std::alloc::dealloc(chunk as *mut u8, layout) };
-        }
-        if !self.spare_chunk.is_null() {
-            unsafe { std::alloc::dealloc(self.spare_chunk as *mut u8, layout) };
-        }
-        *self = Nursery::uninit();
-    }
-
-    /// Copying collection of nursery-resident `Node` chains.
-    ///
-    /// Runs from `alloc` when the interpreter's eager-free list is empty and
-    /// the current bump chunk is exhausted. The collector follows RPython
-    /// incminimark's nursery evacuation shape, anchored at
-    /// `rpython/memory/gc/incminimark.py`
-    /// `trace_and_drag_out_of_nursery`: copy a nursery object, install a
-    /// forwarding pointer in from-space, then trace copied objects until the
-    /// worklist is drained. `Node` is headerless (`value,next`), so the
-    /// forwarding mark lives in a side bitmap per from-space chunk and the
-    /// forwarded address is stored in the old node's `next` field after
-    /// copying.
-    ///
-    /// Root set:
-    /// - `port.head` (stacks and the queue store values in buffers),
-    /// - the allocating call's `&mut next`, which may still be register-held
-    ///   before the caller stores the new head, and
-    /// - every slot reported by [`NODE_ROOT_WALK_HOOK`] for JIT-held node
-    ///   references.
-    ///
-    /// The queue is a value ring, not a node chain; its words are walked as
-    /// bigint roots, not as nursery nodes.
-    ///
-    /// Soundness contract: at can-collect calls, `SAVE_GCREF_REGS` spills all
-    /// JIT-held `Ref`s to `jf_gcmap`-marked jitframe slots, and the hook walks
-    /// those slots before from-space is released. Interpreter helpers never
-    /// hold a node pointer across allocation except for the forwarded `next`
-    /// root passed here.
-    #[cold]
-    fn collect(&mut self, keep: &mut *mut linkedlist::Node) {
-        let storage_addr = GC_ROOTS.load(Ordering::Relaxed);
-        if storage_addr == 0 || self.chunks.is_empty() {
-            return;
-        }
-        #[cfg(test)]
-        COPYING_COLLECT_COUNT_FOR_TESTS.fetch_add(1, Ordering::Relaxed);
-
-        if self.collect_count >= max_collects() {
-            return;
-        }
-        self.collect_count += 1;
-        self.collected = true;
-        let storage = unsafe { &mut *(storage_addr as *mut Storage) };
-        let from_chunks = self.chunks.clone();
-        let mut copy = CopyState::new(from_chunks);
-        let gc_log = gc_log_enabled();
-        let mut jit_slots = 0usize;
-        let mut jit_node_slots = 0usize;
-        if gc_log {
-            static N: AtomicUsize = AtomicUsize::new(0);
-            eprintln!(
-                "@@@GC collect#{} chunks={}",
-                N.fetch_add(1, Ordering::Relaxed),
-                self.chunks.len()
-            );
-        }
-
-        let first_to = if self.spare_chunk.is_null() {
-            self.allocate_chunk()
-        } else {
-            let chunk = self.spare_chunk;
-            self.spare_chunk = std::ptr::null_mut();
-            chunk
-        };
-        copy.add_to_chunk(first_to);
-
-        self.forward_root(&mut copy, keep as *mut *mut linkedlist::Node);
-        storage.walk_node_roots(&mut |slot| self.forward_root(&mut copy, slot));
-
-        let hook_addr = NODE_ROOT_WALK_HOOK.load(Ordering::Relaxed);
-        if hook_addr != 0 {
-            let hook: NodeRootWalkHook = unsafe { std::mem::transmute(hook_addr) };
-            let mut visit = |slot: *mut *mut linkedlist::Node| {
-                jit_slots += 1;
-                if gc_log && !slot.is_null() {
-                    let v = unsafe { *slot };
-                    if let Some(off) = Self::chunk_byte_offset(&copy.from_chunks, v) {
-                        jit_node_slots += 1;
-                        // `Node` is headerless, so a slot is treated as a node
-                        // purely because its address lands in a nursery chunk.
-                        // Report the offset: a value that is not a multiple of
-                        // `NODE_SIZE` is not a node start, and forwarding it
-                        // would write a forwarding pointer into the middle of
-                        // some other node.
-                        eprintln!(
-                            "@@@GC   jit_node_slot slot={slot:?} node={v:?} off={off} misalign={}",
-                            off % NODE_SIZE
-                        );
-                    }
-                }
-                if !drop_jit_roots() {
-                    self.forward_root(&mut copy, slot);
-                }
-            };
-            hook(&mut visit);
-        }
-        if gc_log {
-            eprintln!("@@@GC   jit_root_slots={jit_slots} of_which_nursery={jit_node_slots}");
-        }
-
-        self.trace_copied_nodes(&mut copy);
-
-        let old_chunks = std::mem::replace(&mut self.chunks, copy.to_chunks);
-        self.rebuild_chunk_ranges();
-        self.free = copy.to_free;
-        self.end = copy.to_end;
-        self.free_list = std::ptr::null_mut();
-
-        // Diagnostic: quarantine the N most recent from-space chunks instead of
-        // releasing/reusing them, so a stale pointer missed by the root walk
-        // reads its pre-copy contents rather than recycled memory. Separates
-        // "stale pointer into recycled memory" from other evacuation faults.
-        let quarantine = std::env::var("AHEUI_GC_QUARANTINE")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
-        if quarantine > 0 {
-            self.spare_chunk = std::ptr::null_mut();
-            // Optional: stamp every evacuated node's `value` with a sentinel so a
-            // stale read of from-space is identifiable at its consumption point.
-            // `next` keeps its forwarding pointer (the bitmap is per-collect, so
-            // it is dead once this returns) to leave chain walks reachable.
-            let poison = std::env::var_os("AHEUI_GC_POISON").is_some();
-            for chunk in &old_chunks {
-                if poison {
-                    for i in 0..NURSERY_SIZE {
-                        unsafe { (*chunk.add(i)).value = crate::value::val_from_i32(0x5EEDDEA) };
-                    }
-                }
-            }
-            for chunk in old_chunks {
-                self.quarantined.push(chunk);
-            }
-            while self.quarantined.len() > quarantine {
-                let old = self.quarantined.remove(0);
-                self.release_chunk(old);
-            }
-            return;
-        }
-        let mut spare = old_chunks.into_iter();
-        self.spare_chunk = spare.next().unwrap_or(std::ptr::null_mut());
-        for chunk in spare {
-            self.release_chunk(chunk);
-        }
-    }
-
-    fn trace_copied_nodes(&mut self, copy: &mut CopyState) {
-        let mut scan_chunk = 0usize;
-        let mut scan = copy.to_chunks[0];
-        loop {
-            if scan_chunk >= copy.to_chunks.len() {
-                break;
-            }
-
-            if scan_chunk + 1 == copy.to_chunks.len() {
-                if scan == copy.to_free {
-                    break;
-                }
-            } else {
-                let chunk_end = unsafe { copy.to_chunks[scan_chunk].add(NURSERY_SIZE) };
-                if scan == chunk_end {
-                    scan_chunk += 1;
-                    scan = copy.to_chunks[scan_chunk];
-                    continue;
-                }
-            }
-
-            self.forward_root(copy, unsafe { std::ptr::addr_of_mut!((*scan).next) });
-            scan = unsafe { scan.add(1) };
-        }
-    }
-
-    fn forward_root(&mut self, copy: &mut CopyState, slot: *mut *mut linkedlist::Node) {
-        if slot.is_null() {
-            return;
-        }
-        let old = unsafe { *slot };
-        if old.is_null() {
-            return;
-        }
-        let Some((ci, index)) = Self::chunk_slot(&copy.from_chunks, old) else {
-            return;
-        };
-
-        let bit = 1u64 << (index % 64);
-        if copy.forwarded[ci][index / 64] & bit != 0 {
-            unsafe {
-                *slot = (*old).next;
-            }
-            return;
-        }
-
-        let new = self.copy_alloc(copy);
-        unsafe {
-            (*new).value = (*old).value;
-            (*new).next = (*old).next;
-            (*old).next = new;
-            *slot = new;
-        }
-        copy.forwarded[ci][index / 64] |= bit;
-    }
-
-    fn copy_alloc(&mut self, copy: &mut CopyState) -> *mut linkedlist::Node {
-        if copy.to_free >= copy.to_end {
-            let chunk = self.allocate_chunk();
-            copy.add_to_chunk(chunk);
-        }
-        let node = copy.to_free;
-        copy.to_free = unsafe { copy.to_free.add(1) };
-        node
-    }
-
-    /// Byte offset of `node` within whichever chunk contains it, or `None` if
-    /// it lies outside every chunk. Unlike [`Self::chunk_slot`] this does not
-    /// assume node alignment, so it can report a pointer into the middle of a
-    /// node.
-    fn chunk_byte_offset(
-        chunks: &[*mut linkedlist::Node],
-        node: *mut linkedlist::Node,
-    ) -> Option<usize> {
-        if node.is_null() {
-            return None;
-        }
-        let node_addr = node as usize;
-        for &base in chunks {
-            let base_addr = base as usize;
-            if node_addr >= base_addr && node_addr < base_addr + NURSERY_SIZE * NODE_SIZE {
-                return Some(node_addr - base_addr);
-            }
-        }
-        None
-    }
-
-    fn chunk_slot(
-        chunks: &[*mut linkedlist::Node],
-        node: *mut linkedlist::Node,
-    ) -> Option<(usize, usize)> {
-        let node_addr = node as usize;
-        for (ci, &base) in chunks.iter().enumerate() {
-            let base_addr = base as usize;
-            let end = base_addr + NURSERY_SIZE * NODE_SIZE;
-            if node_addr >= base_addr && node_addr < end {
-                let slot = unsafe { node.offset_from(base) } as usize;
-                return Some((ci, slot));
-            }
-        }
-        None
-    }
-}
-
-struct CopyState {
-    from_chunks: Vec<*mut linkedlist::Node>,
-    forwarded: Vec<Box<[u64]>>,
-    to_chunks: Vec<*mut linkedlist::Node>,
-    to_free: *mut linkedlist::Node,
-    to_end: *mut linkedlist::Node,
-}
-
-impl CopyState {
-    fn new(from_chunks: Vec<*mut linkedlist::Node>) -> Self {
-        const WORDS: usize = NURSERY_SIZE / 64;
-        let forwarded = (0..from_chunks.len())
-            .map(|_| vec![0u64; WORDS].into_boxed_slice())
-            .collect();
-        CopyState {
-            from_chunks,
-            forwarded,
-            to_chunks: Vec::new(),
-            to_free: std::ptr::null_mut(),
-            to_end: std::ptr::null_mut(),
-        }
-    }
-
-    fn add_to_chunk(&mut self, chunk: *mut linkedlist::Node) {
-        self.to_chunks.push(chunk);
-        self.to_free = chunk;
-        self.to_end = unsafe { chunk.add(NURSERY_SIZE) };
-    }
-}
-
-static mut NURSERY: Nursery = Nursery::uninit();
-
-/// Root set for `Nursery::collect`: raw `*mut Storage` whose pool heads,
-/// queue tail, and port head enumerate interpreter-visible live nodes.
-/// Registered by the mainloop via [`set_gc_roots`] after
-/// `Storage::refresh_pools`. Zero until set, which disables collection (the
-/// allocator then only bumps / grows).
+/// Root set for MiniMark extra-root walking and the bigint value walk:
+/// the live `Storage` whose port head enumerates interpreter-visible
+/// Node objects. Registered by the mainloop via [`set_gc_roots`] after
+/// `Storage::refresh_pools`. Zero until set.
 static GC_ROOTS: AtomicUsize = AtomicUsize::new(0);
-
-pub type NodeRootWalkHook = fn(&mut dyn FnMut(*mut *mut Node));
-
-/// Optional JIT-frame root walker for moving `Node` pointers. The JIT
-/// registers a function that visits every mutable jitframe slot holding a node
-/// reference before copying collection swaps spaces.
-pub static NODE_ROOT_WALK_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Signature of [`BAND_ROOT_WALK_HOOK`].
 pub type BandRootWalkHook = fn(&mut dyn FnMut(&mut Val));
@@ -642,9 +60,6 @@ pub type BandRootWalkHook = fn(&mut dyn FnMut(&mut Val));
 /// enumeration, and only the caller can bound which slots are live. Zero when
 /// nobody holds any, which is the plain interpreter's case.
 pub static BAND_ROOT_WALK_HOOK: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(test)]
-static COPYING_COLLECT_COUNT_FOR_TESTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Register the live `Storage` as the collection root set. Called once from
 /// the mainloop after the storage pointers are refreshed.
@@ -682,10 +97,31 @@ impl Drop for GcRootsGuard {
             )
             .is_ok()
         {
-            NODE_ROOT_WALK_HOOK.store(0, Ordering::Relaxed);
             BAND_ROOT_WALK_HOOK.store(0, Ordering::Relaxed);
         }
     }
+}
+
+/// Visit every interpreter-owned `Node` pointer slot MiniMark must keep live.
+///
+/// Today that is only `port.base.head` (`Storage::walk_node_roots`). Null
+/// slots are visited so a moving visitor can write a forwarded address back.
+pub fn walk_node_root_slots(visit: &mut dyn FnMut(*mut *mut Node)) {
+    let storage_addr = GC_ROOTS.load(Ordering::Relaxed);
+    if storage_addr == 0 {
+        return;
+    }
+    let storage = unsafe { &mut *(storage_addr as *mut Storage) };
+    storage.walk_node_roots(visit);
+}
+
+/// Serializes every test that publishes the process-global `GC_ROOTS`.
+#[cfg(test)]
+pub(crate) fn gc_roots_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(feature = "bigint-backend")]
@@ -722,15 +158,12 @@ pub fn walk_bigint_root_values(visit: &mut dyn FnMut(&mut Val)) {
         hook(visit);
     }
 
-    // Bignum roots come from Storage and from whatever the band hook adds. The
-    // collection safepoint is the bignum allocation itself
-    // (`alloc_bigint_oldgen`), reached at an aheui op
-    // boundary where every live bignum is in a committed Storage node; the
-    // just-computed result is not yet a GC object. Do NOT reuse the untyped JIT
-    // shadow-stack node hook here: its slots can hold Stack*/Storage* pointers,
-    // and blindly following `.next` from those addresses walks arbitrary memory
-    // forever. `Nursery::collect` may use the hook because `forward_root`
-    // range-checks each slot against node chunks before treating it as a Node.
+    // Bignum roots come from Storage and from whatever the band hook adds.
+    // The collection safepoint is the bignum allocation itself
+    // (`alloc_bigint_oldgen`), reached at an aheui op boundary where every
+    // live bignum is in a committed Storage node; the just-computed result
+    // is not yet a GC object. Node objects are MiniMark-typed and traced
+    // from `port.base.head` via the extra-root walker.
 
     crate::value::walk_bigint_transient_roots(visit);
 }
@@ -761,175 +194,6 @@ pub fn promote_all_root_values() -> bool {
         walk_bigint_root_values(&mut |v: &mut Val| crate::value::promote_raw_value(v));
     });
     true
-}
-
-/// Report any storage whose node chain disagrees with its recorded `size`,
-/// bracketing a collection so a malformed chain can be attributed to the
-/// collector or to the mutator that ran before it. Gated on `AHEUI_GC_LOG`
-/// so it is available in a release build.
-///
-/// `rpython/memory/gc/base.py` runs the analogous `debug_check_consistency`
-/// walk around each collection under `debug_gc`.
-#[cold]
-fn gc_log_check_chains(when: &str) {
-    if !gc_log_enabled() {
-        return;
-    }
-    let storage_addr = GC_ROOTS.load(Ordering::Relaxed);
-    if storage_addr == 0 {
-        return;
-    }
-    let storage = unsafe { &*(storage_addr as *const Storage) };
-    let digest = storage.chain_digest();
-    let violation = storage.check_chains();
-    let violation = violation.as_deref().unwrap_or("ok");
-    eprintln!("@@@GC chains {when} collect: {violation}");
-
-    // Node addresses change on every collection but the values they carry
-    // must not, so a storage whose digest moves across a collection has been
-    // altered by the collector itself.
-    thread_local! {
-        static BEFORE: std::cell::RefCell<([u64; STORAGE_COUNT], Vec<Vec<u64>>)> =
-            const { std::cell::RefCell::new(([0; STORAGE_COUNT], Vec::new())) };
-    }
-    if when == "before" {
-        let values = (0..STORAGE_COUNT)
-            .map(|i| storage.chain_values(i))
-            .collect();
-        BEFORE.with(|b| *b.borrow_mut() = (digest, values));
-        return;
-    }
-    BEFORE.with(|b| {
-        let (before_digest, before_values) = &*b.borrow();
-        for (i, before) in before_digest.iter().enumerate() {
-            if *before == digest[i] {
-                continue;
-            }
-            let after = storage.chain_values(i);
-            let before = &before_values[i];
-            let at = (0..before.len().max(after.len()))
-                .find(|&n| before.get(n) != after.get(n))
-                .unwrap_or(0);
-            let lo = at.saturating_sub(2);
-            eprintln!(
-                "@@@GC   CONTENT-CHANGED storage[{i}] len {} -> {} first differing index {at}",
-                before.len(),
-                after.len(),
-            );
-            eprintln!(
-                "@@@GC     before[{lo}..]: {:x?}",
-                &before[lo..(lo + 5).min(before.len())]
-            );
-            eprintln!(
-                "@@@GC     after [{lo}..]: {:x?}",
-                &after[lo..(lo + 5).min(after.len())]
-            );
-        }
-    });
-}
-
-#[inline(always)]
-pub fn alloc_node(value: Val, next: *mut linkedlist::Node) -> *mut linkedlist::Node {
-    unsafe {
-        let p = std::ptr::addr_of_mut!(NURSERY);
-        (*p).alloc(value, next)
-    }
-}
-
-/// Return a node to the free list. Called by `LinkedList::pop` to reclaim
-/// memory.
-#[cfg_attr(feature = "jit", majit_macros::dont_look_inside_cannot_raise)]
-#[cfg_attr(feature = "jit", majit_macros::oopspec("raw_free(node)"))]
-#[inline(always)]
-pub fn free_node(node: *mut linkedlist::Node) {
-    unsafe {
-        let p = std::ptr::addr_of_mut!(NURSERY);
-        (*p).free_node(node);
-    }
-}
-
-/// Stable addresses of the nursery bump pointers (`free`, `end`) for the
-/// JIT-emitted inline allocator. The `static NURSERY` never moves, so the
-/// field slot addresses are stable; `grow()` mutates only the contents,
-/// which the inline code re-reads through these addresses each allocation.
-/// `end` is one-past-the-last slot (the nursery_top limit used by `alloc`'s
-/// own `free >= end` guard).
-pub fn nursery_bump_addrs() -> (usize, usize) {
-    unsafe {
-        let p = std::ptr::addr_of_mut!(NURSERY);
-        (
-            std::ptr::addr_of!((*p).free) as usize,
-            std::ptr::addr_of!((*p).end) as usize,
-        )
-    }
-}
-
-/// Stable address of the [`Nursery::free_list`] head, for the same allocator.
-///
-/// `take_node` takes from this list before it bumps, so an inline allocator
-/// that only bumps agrees with it only until a chunk fills: after that every
-/// allocation is served from the list, `free` stays at `end`, and the inline
-/// path can never fire again.
-pub fn nursery_free_list_addr() -> usize {
-    unsafe {
-        let p = std::ptr::addr_of_mut!(NURSERY);
-        std::ptr::addr_of!((*p).free_list) as usize
-    }
-}
-
-/// Stable address of the [`Nursery::recycle_window`] pair, for a JIT-emitted
-/// inline deallocator.
-///
-/// Publishing it alongside [`nursery_free_list_addr`] declares that returning
-/// a node whose address lies in the window is exactly `node.next =
-/// *free_list; *free_list = node` — what [`free_node`] does once `owns` has
-/// answered — and that a node outside it has to reach `free_node` instead.
-pub fn nursery_recycle_window_addr() -> usize {
-    unsafe {
-        let p = std::ptr::addr_of_mut!(NURSERY);
-        std::ptr::addr_of!((*p).recycle_window) as usize
-    }
-}
-
-/// Allocate a zeroed `Node` without initializing fields.
-///
-/// Serves the JIT's `GcAllocator`, so its nodes come from the same nursery the
-/// interpreter path allocates from.
-#[inline(always)]
-pub fn alloc_node_raw() -> *mut linkedlist::Node {
-    alloc_node(val_from_i32(0), std::ptr::null_mut())
-}
-
-/// [`alloc_node_raw`] for a caller that must not collect — the nursery grows
-/// instead of evacuating. Serves the metainterp's jitcode tracer, which holds
-/// raw node pointers outside every root set while it runs `BC_NEW`.
-#[inline(always)]
-pub fn alloc_node_raw_no_collect() -> *mut linkedlist::Node {
-    unsafe {
-        let p = std::ptr::addr_of_mut!(NURSERY);
-        (*p).alloc_no_collect(val_from_i32(0), std::ptr::null_mut())
-    }
-}
-
-/// Serializes every test that touches the process-global `NURSERY`.
-///
-/// `Nursery::reset_for_test` frees every chunk, so a test holding this lock
-/// deallocates nodes any concurrently running test still points at. Tests run
-/// on parallel threads by default, so each one that allocates a `Node` — even
-/// indirectly through `Stack` / `Queue` / `Port` / `Storage` — has to hold it.
-#[cfg(test)]
-pub(crate) fn nursery_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn init_nursery() {
-    unsafe {
-        let p = std::ptr::addr_of_mut!(NURSERY);
-        (*p).init();
-    }
 }
 
 // class Storage(object):
@@ -992,16 +256,31 @@ impl Storage {
         visit(std::ptr::addr_of_mut!(self.port.base.head));
     }
 
-    pub fn new() -> Self {
-        init_nursery();
-
-        let mut storage = Storage {
+    fn empty() -> Self {
+        Storage {
             pools_len: STORAGE_COUNT,
             pools: [std::ptr::null_mut(); STORAGE_COUNT],
             stacks: std::array::from_fn(|_| Stack::new()),
             queue: Queue::new(),
             port: Port::new(),
-        };
+        }
+    }
+
+    pub fn new() -> Self {
+        let mut storage = Self::empty();
+        storage.refresh_pools();
+        storage
+    }
+
+    /// Native-heap `Storage`. rpaheui `aheui.py` `mainloop` holds `storage`
+    /// as its own object (`Storage()`, `selected = storage[0]`), not a
+    /// field of the frame; `linkedlist.py` `Stack` / `Queue` / `Port` are
+    /// likewise separate. A MiniMark-inlined `Storage` would make
+    /// `storage_ref` / `selected_ref` interior pointers, and
+    /// `OldGen::contains` is a page-range test so they would pass
+    /// `is_managed_heap_object`.
+    pub fn new_boxed() -> Box<Self> {
+        let mut storage = Box::new(Self::empty());
         storage.refresh_pools();
         storage
     }
@@ -1076,11 +355,11 @@ impl Storage {
     /// Order-sensitive digest of every storage's contents: the index, the
     /// recorded size, and each node's raw `value` word, in chain order.
     ///
-    /// Node addresses change on every collection but the values they carry
-    /// must not, so bracketing a collection with this digest asks whether the
-    /// collector is observably the identity on storage. A bigint `Val` is a
-    /// pointer into the majit heap, which the node collector does not move, so
-    /// hashing the raw word stays stable for those too.
+    /// Node addresses may change on a MiniMark minor collection but the values
+    /// they carry must not, so bracketing a collection with this digest asks
+    /// whether the collector is observably the identity on storage. A bigint
+    /// `Val` is a MiniMark heap pointer; hashing the raw word stays stable for
+    /// those too.
     pub fn chain_digest(&self) -> [u64; STORAGE_COUNT] {
         std::array::from_fn(|i| {
             let list = self.dispatch(i);
@@ -1240,56 +519,29 @@ mod tests {
     use super::*;
     use std::sync::MutexGuard;
 
-    struct NurseryTestGuard {
+    struct RootTestGuard {
         _lock: MutexGuard<'static, ()>,
     }
 
-    impl NurseryTestGuard {
+    impl RootTestGuard {
         fn new() -> Self {
-            let lock = super::nursery_test_lock();
-
+            let lock = super::gc_roots_test_lock();
             GC_ROOTS.store(0, Ordering::Relaxed);
-            NODE_ROOT_WALK_HOOK.store(0, Ordering::Relaxed);
-            COPYING_COLLECT_COUNT_FOR_TESTS.store(0, Ordering::Relaxed);
-            unsafe {
-                (*std::ptr::addr_of_mut!(NURSERY)).reset_for_test();
-            }
-
-            NurseryTestGuard { _lock: lock }
+            BAND_ROOT_WALK_HOOK.store(0, Ordering::Relaxed);
+            RootTestGuard { _lock: lock }
         }
     }
 
-    impl Drop for NurseryTestGuard {
+    impl Drop for RootTestGuard {
         fn drop(&mut self) {
             GC_ROOTS.store(0, Ordering::Relaxed);
-            NODE_ROOT_WALK_HOOK.store(0, Ordering::Relaxed);
-            unsafe {
-                (*std::ptr::addr_of_mut!(NURSERY)).reset_for_test();
-            }
+            BAND_ROOT_WALK_HOOK.store(0, Ordering::Relaxed);
         }
-    }
-
-    fn assert_chain_in_current_chunks(mut node: *mut Node, expected_len: usize, label: &str) {
-        let chunks = unsafe { &(*std::ptr::addr_of!(NURSERY)).chunks };
-        let mut seen = 0usize;
-        while !node.is_null() {
-            assert!(
-                Nursery::chunk_slot(chunks, node).is_some(),
-                "{label} node {seen} points outside current to-space chunks"
-            );
-            seen += 1;
-            assert!(
-                seen <= expected_len,
-                "{label} chain is longer than expected or cyclic"
-            );
-            node = unsafe { (*node).next };
-        }
-        assert_eq!(seen, expected_len, "{label} chain length changed");
     }
 
     #[test]
     fn node_root_walk_rewrites_every_owner_without_pool_aliases() {
-        let _guard = NurseryTestGuard::new();
+        let _guard = RootTestGuard::new();
         let mut storage = Storage::new();
         // Deliberately discard the lookup aliases: the storage fields own roots.
         storage.pools.fill(std::ptr::null_mut());
@@ -1311,8 +563,7 @@ mod tests {
 
     #[test]
     fn root_scope_clears_publications_on_normal_exit_and_unwind() {
-        let _guard = NurseryTestGuard::new();
-        fn node_hook(_: &mut dyn FnMut(*mut *mut Node)) {}
+        let _guard = RootTestGuard::new();
         fn band_hook(_: &mut dyn FnMut(&mut Val)) {}
         for unwind in [false, true] {
             let result = std::panic::catch_unwind(|| {
@@ -1326,8 +577,6 @@ mod tests {
                     let owner = storage.dispatch_mut(i).base_mut() as *mut _;
                     assert_eq!(storage.pools[i], owner);
                 }
-                NODE_ROOT_WALK_HOOK
-                    .store(node_hook as NodeRootWalkHook as usize, Ordering::Relaxed);
                 BAND_ROOT_WALK_HOOK
                     .store(band_hook as BandRootWalkHook as usize, Ordering::Relaxed);
                 if unwind {
@@ -1336,14 +585,12 @@ mod tests {
             });
             assert_eq!(result.is_err(), unwind);
             assert_eq!(GC_ROOTS.load(Ordering::Relaxed), 0);
-            assert_eq!(NODE_ROOT_WALK_HOOK.load(Ordering::Relaxed), 0);
             assert_eq!(BAND_ROOT_WALK_HOOK.load(Ordering::Relaxed), 0);
         }
     }
 
     #[test]
     fn test_storage_init() {
-        let _lock = super::nursery_test_lock();
         let storage = Storage::new();
         assert_eq!(storage.stacks.len(), STORAGE_COUNT);
         assert_eq!(storage.stack(0).__len__(), 0);
@@ -1354,7 +601,6 @@ mod tests {
     #[test]
     fn test_storage_queue_dispatch() {
         // Queue polymorphic dispatch goes through LinkedList trait.
-        let _lock = super::nursery_test_lock();
         let mut storage = Storage::new();
         let q = storage.dispatch_mut(VAL_QUEUE);
         q.push(val_from_i32(1));
@@ -1377,7 +623,7 @@ mod tests {
     fn test_promote_all_root_values_reaches_every_holder() {
         use crate::value::val_from_raw_i64;
 
-        let _guard = NurseryTestGuard::new();
+        let _guard = RootTestGuard::new();
 
         let mut storage = Storage::new();
         storage.refresh_pools();
@@ -1393,8 +639,8 @@ mod tests {
         storage.dispatch_mut(stack_idx).push(val_from_raw_i64(-5));
         storage.dispatch_mut(stack_idx).push(val_from_raw_i64(BIG));
         storage.dispatch_mut(VAL_QUEUE).push(val_from_raw_i64(11));
-        storage.dispatch_mut(VAL_PORT).push(val_from_raw_i64(13));
-        // After the port push, which writes `last_push` itself.
+        // Port nodes need MiniMark (`alloc_node`). `last_push` is the
+        // off-chain holder the walk must still reach.
         storage.port.last_push = val_from_raw_i64(17);
 
         assert!(
@@ -1405,7 +651,7 @@ mod tests {
 
         let mut seen = Vec::new();
         walk_bigint_root_values(&mut |v: &mut Val| seen.push(v.try_to_i64()));
-        for want in [BIG, -5, 11, 13, 17] {
+        for want in [BIG, -5, 11, 17] {
             assert!(
                 seen.contains(&Some(want)),
                 "promotion did not reach {want}; walked {seen:?}"
@@ -1435,7 +681,7 @@ mod tests {
             Box::into_raw(Box::new(v))
         }
 
-        let _guard = NurseryTestGuard::new();
+        let _guard = RootTestGuard::new();
         COLLECTS.store(0, Ordering::Relaxed);
         crate::value::register_bigint_maybe_collect_hook(counting_collect);
         crate::value::register_bigint_alloc_hook(collecting_alloc);
@@ -1481,7 +727,6 @@ mod tests {
 
     #[test]
     fn test_unused_stack_has_no_buffer_until_first_push() {
-        let _lock = super::nursery_test_lock();
         let mut storage = Storage::new();
         let stack_idx = (0..STORAGE_COUNT)
             .find(|&idx| idx != VAL_QUEUE && idx != VAL_PORT)

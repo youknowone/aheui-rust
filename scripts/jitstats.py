@@ -180,22 +180,11 @@ def run_path(
 
 
 def arm_stale_read_oracle() -> None:
-    """Stamp freed storage memory, so a read through a stale base is visible.
+    """Formerly armed `AHEUI_GC_POISON` on the headerless copying collector.
 
-    A read through a buffer base that a realloc moved is otherwise SILENT and
-    usually returns the CORRECT bytes: the copy-then-free leaves the very
-    values that were copied out sitting in the recycled block, so stdout is
-    byte-identical and no stdout/exit oracle — not the A/B, not `out_sha`, not
-    the committed `.out` — can see the defect until an unrelated allocation
-    happens to reuse that block. Stamping turns it into a sentinel that reaches
-    the first consumer.
-
-    Every axis that runs programs arms it. It is not free — it writes over each
-    released block — but it is the only oracle here that answers the question,
-    and the gated corpus runs green under it with no baseline movement, so it
-    costs the gate nothing to be able to see.
+    MiniMark reclaims `Node` objects; that knob no longer exists.
     """
-    os.environ["AHEUI_GC_POISON"] = "1"
+    return
 
 
 def corpus_snapshot(jit: "Run", out_ok: str) -> str:

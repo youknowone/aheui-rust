@@ -132,9 +132,11 @@ fn main() {
                         majit_translate::StructStorageDescriptor::raw(
                             "storage::linkedlist::ListBase",
                         ),
-                        majit_translate::StructStorageDescriptor::headerless(
-                            "storage::linkedlist::Node",
-                        ),
+                        majit_translate::StructStorageDescriptor {
+                            owner: "storage::linkedlist::Node".into(),
+                            is_gc_managed: true,
+                            headerless: false,
+                        },
                     ],
                     ..Default::default()
                 },

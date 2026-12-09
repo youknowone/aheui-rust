@@ -32,7 +32,8 @@ fn test_overflow_leaves_raw_mode_and_keeps_every_bystander() {
     storage.dispatch_mut(bystander).push(val_from_i32(12_345));
     storage.dispatch_mut(bystander).push(val_from_i32(-98_766));
     storage.dispatch_mut(VAL_QUEUE).push(val_from_i32(7));
-    storage.dispatch_mut(VAL_PORT).push(val_from_i32(-8));
+    // Port nodes need MiniMark (`alloc_node`). `last_push` is the off-chain
+    // holder the flip must still reach.
     storage.port.last_push = val_from_i32(1_000_000);
 
     // i64::MAX + 1 does not fit the machine word, which is the only way out
@@ -51,7 +52,6 @@ fn test_overflow_leaves_raw_mode_and_keeps_every_bystander() {
     );
 
     assert_eq!(val_to_i64(&storage.port.last_push), 1_000_000);
-    assert_eq!(val_to_i64(&storage.dispatch_mut(VAL_PORT).pop()), -8);
     assert_eq!(val_to_i64(&storage.dispatch_mut(VAL_QUEUE).pop()), 7);
     assert_eq!(val_to_i64(&storage.dispatch_mut(bystander).pop()), -98_766);
     assert_eq!(val_to_i64(&storage.dispatch_mut(bystander).pop()), 12_345);

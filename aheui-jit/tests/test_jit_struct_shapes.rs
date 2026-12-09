@@ -1,6 +1,8 @@
 //! Verify `#[jit_struct]` descr registration for aheui's linked-list
 //! storage types (Node, ListBase, Stack, Queue, Port).
 
+mod common;
+
 use majit_ir::descr::{Descr, GcCache, LLType};
 use majit_ir::value::Type;
 use majit_macros::jit_struct;
@@ -170,4 +172,92 @@ fn the_ports_own_word_follows_the_bases() {
     assert_eq!(head_fd.index_in_parent(), 0);
     assert_eq!(size_fd.index_in_parent(), 1);
     assert_eq!(last_fd.index_in_parent(), 2);
+}
+
+/// `gc.py GcLLDescr_framework.init_size_descr`: a Node allocated after a
+/// Port loop whose trace inlines `swap_base_known_two` (GETFIELD of
+/// `Node.next`) carries the same collector tid as the cached Node SizeDescr.
+/// KIND_PORT `OP_POP` residualizes (`jit_storage_pop`); SWAP is the portal
+/// arm that inlines the Node-touching pipeline jitcode.
+#[test]
+fn node_alloc_and_sizedescr_share_one_collector_tid() {
+    use aheui_runtime::storage::{NODE_NEXT_OFFSET, NODE_SIZE, alloc_node};
+    use aheui_runtime::value::val_from_i32;
+    use aheuinterpreter::majit_gc::header::header_of;
+    use ahsembler::consts::{
+        OP_BRPOP2, OP_HALT, OP_JMP, OP_POP, OP_PUSH, OP_SEL, OP_SWAP, VAL_PORT,
+    };
+    use majit_ir::descr::gc_cache;
+
+    let mut asm = common::Asm::new();
+    asm.emit(OP_SEL, VAL_PORT as i32)
+        .emit(OP_PUSH, 7)
+        .emit_n(32, OP_PUSH, |_| 1)
+        .label(common::LABEL_LOOP)
+        .emit(OP_BRPOP2, common::LABEL_END)
+        .emit(OP_SWAP, common::NONE)
+        .emit(OP_POP, common::NONE)
+        .emit(OP_PUSH, 1)
+        .emit(OP_POP, common::NONE)
+        .emit(OP_JMP, common::LABEL_LOOP)
+        .label(common::LABEL_END)
+        .emit(OP_HALT, common::NONE);
+    let program = asm.build();
+
+    aheui_jit::init_gc_subsystem();
+    let _ = aheui_jit::mainloop(&program, common::THRESHOLD);
+
+    let cache = gc_cache().lock();
+    let mut node_offsets: Option<Vec<(String, usize)>> = None;
+    let mut node_tid: Option<u32> = None;
+    let mut state_offsets: Option<Vec<(String, usize)>> = None;
+    for descr in cache._cache_size.values() {
+        let Some(sd) = descr.as_size_descr() else {
+            continue;
+        };
+        let fields: Vec<(String, usize)> = sd
+            .gc_fielddescrs()
+            .iter()
+            .map(|fd| (fd.field_name().to_string(), fd.offset()))
+            .collect();
+        eprintln!(
+            "SizeDescr size={} gc_managed={} headerless={} tid={} gc_fielddescrs={fields:?}",
+            sd.size(),
+            sd.is_gc_managed(),
+            sd.headerless(),
+            sd.type_id(),
+        );
+        if sd.is_gc_managed()
+            && !sd.headerless()
+            && sd.size() == NODE_SIZE
+            && fields.iter().any(|(_, off)| *off == NODE_NEXT_OFFSET)
+        {
+            node_offsets = Some(fields.clone());
+            node_tid = Some(sd.type_id());
+        }
+        if fields
+            .iter()
+            .any(|(name, _)| name.contains("selected_ref") || name.contains("storage_ref"))
+        {
+            state_offsets = Some(fields);
+        }
+    }
+    drop(cache);
+
+    eprintln!("Node gc_fielddescrs={node_offsets:?}");
+    eprintln!("AheuiState gc_fielddescrs={state_offsets:?}");
+
+    let node_offsets = node_offsets.expect("pipeline mint of Node SizeDescr");
+    let descr_tid = node_tid.expect("Node SizeDescr type_id");
+    assert_eq!(
+        node_offsets.iter().map(|(_, off)| *off).collect::<Vec<_>>(),
+        vec![NODE_NEXT_OFFSET],
+        "Node SizeDescr.gc_fielddescrs must be exactly [NODE_NEXT_OFFSET]; got {node_offsets:?}"
+    );
+    assert_ne!(descr_tid, 0);
+    assert_ne!(descr_tid, u32::MAX);
+
+    let node = alloc_node(val_from_i32(0), std::ptr::null_mut());
+    let header_tid = unsafe { (*header_of(node as usize)).type_id() };
+    assert_eq!(header_tid, descr_tid);
 }

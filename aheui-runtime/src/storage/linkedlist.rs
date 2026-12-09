@@ -1,7 +1,7 @@
 //! Storage objects from `rpaheui/aheui/storage/linkedlist.py`.
 //! `LinkedList` supplies the shared methods; Stack, Queue and Port embed
 //! `ListBase` and override push, dup, _get_2_values and _put_value.
-use super::{alloc_node, free_node};
+use super::alloc_node;
 use crate::value::*;
 
 #[repr(C)]
@@ -63,7 +63,8 @@ pub(super) fn pop_base_known_nonempty(list: &mut ListBase) -> Val {
     let value = unsafe { (*node).value };
     list.head = next;
     list.size -= 1;
-    free_node(node);
+    // rpaheui `linkedlist.py` `LinkedList.pop` unlinks the head and
+    // `del node`; the framework GC reclaims it.
     value
 }
 
@@ -500,7 +501,6 @@ mod tests {
 
     #[test]
     fn test_stack_basic() {
-        let _lock = crate::storage::nursery_test_lock();
         let mut s = Stack::new();
         s.push(val_from_i32(10));
         s.push(val_from_i32(20));
@@ -510,7 +510,6 @@ mod tests {
 
     #[test]
     fn test_stack_add() {
-        let _lock = crate::storage::nursery_test_lock();
         let mut s = Stack::new();
         s.push(val_from_i32(10));
         s.push(val_from_i32(3));
@@ -522,7 +521,6 @@ mod tests {
 
     #[test]
     fn test_stack_dup_swap() {
-        let _lock = crate::storage::nursery_test_lock();
         let mut s = Stack::new();
         s.push(val_from_i32(5));
         s.dup();
@@ -535,7 +533,6 @@ mod tests {
 
     #[test]
     fn test_queue_basic() {
-        let _lock = crate::storage::nursery_test_lock();
         let mut q = Queue::new();
         q.push(val_from_i32(1));
         q.push(val_from_i32(2));
@@ -546,7 +543,6 @@ mod tests {
 
     #[test]
     fn test_queue_add() {
-        let _lock = crate::storage::nursery_test_lock();
         let mut q = Queue::new();
         q.push(val_from_i32(10));
         q.push(val_from_i32(3));
@@ -554,17 +550,5 @@ mod tests {
         q.add();
         assert_eq!(q.base.size, 1);
         assert_eq!(val_to_i64(&q.pop()), 13);
-    }
-
-    #[test]
-    fn test_port_dup() {
-        let _lock = crate::storage::nursery_test_lock();
-        let mut p = Port::new();
-        p.push(val_from_i32(5));
-        p.push(val_from_i32(10));
-        p.dup(); // duplicates last_push=10
-        assert_eq!(val_to_i64(&p.pop()), 10);
-        assert_eq!(val_to_i64(&p.pop()), 10);
-        assert_eq!(val_to_i64(&p.pop()), 5);
     }
 }

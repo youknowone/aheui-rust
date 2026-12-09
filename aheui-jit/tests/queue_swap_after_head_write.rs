@@ -20,9 +20,10 @@ mod common;
 
 use ahsembler::compiler::Program;
 use ahsembler::consts::{
-    OP_ADD, OP_BRPOP1, OP_BRPOP2, OP_DUP, OP_HALT, OP_JMP, OP_PUSH, OP_SEL, OP_SWAP, VAL_QUEUE,
+    OP_ADD, OP_BRPOP1, OP_BRPOP2, OP_DUP, OP_HALT, OP_JMP, OP_POP, OP_PUSH, OP_SEL, OP_SWAP,
+    VAL_PORT, VAL_QUEUE,
 };
-use common::{Asm, LABEL_END, LABEL_LOOP, NONE, QOp, SEED, seed_value};
+use common::{Asm, ITERATIONS, LABEL_END, LABEL_LOOP, NONE, QOp, SEED, seed_value};
 
 /// `SEL 21; PUSH×SEED; loop { SWAP; DUP; SWAP; ADD; SWAP; ADD }; HALT`.
 fn queue_swap_drain() -> Program {
@@ -56,6 +57,13 @@ fn queue_swap_drain() -> Program {
 
 #[test]
 fn a_queue_swap_reads_the_head_its_own_trace_wrote() {
+    // `incminimark.py` `read_from_env('PYPY_GC_NURSERY')` / `debug_tiny_nursery`.
+    // Below `minsize` the arena stays large enough for one object and the
+    // request becomes the post-reserve budget, so a compiled Port loop
+    // collects during `execute_token`. This process has one `#[test]`.
+    // SAFETY: MiniMark reads the name once at `MiniMarkGC::new`.
+    unsafe { std::env::set_var("PYPY_GC_NURSERY", "4096") };
+
     let expected = common::drain_queue_model(&[
         QOp::Swap,
         QOp::Dup,
@@ -74,4 +82,89 @@ fn a_queue_swap_reads_the_head_its_own_trace_wrote() {
          fails to a different value"
     );
     common::assert_compiled("the queue swap arm's lowering");
+
+    // Same binary: one `#[test]` (`common/mod.rs`). Port still chains Nodes
+    // (`linkedlist.py` `Port`); the hot loop pushes and pops it.
+    let program = port_push_pop_drain();
+    aheui_jit::init_gc_subsystem();
+    let interp = aheui_runtime::value::val_to_i64(&aheuinterpreter::interp::mainloop(&program));
+    let jit = common::run(&program);
+    assert_eq!(
+        jit, interp,
+        "compiled Port push/pop disagrees with `--jit=off`"
+    );
+    assert_eq!(
+        jit, PORT_SENTINEL as i64,
+        "the sentinel Node did not escape"
+    );
+    let stats = aheui_jit::last_jit_stats().expect("mainloop records its JitStats");
+    assert_eq!(
+        stats.internal_compile_panics, 0,
+        "compiled Port allocation panicked inside the JIT"
+    );
+    common::assert_compiled("Port storage Node allocation");
+
+    // `OP_SEL` intern `selected_ref` as a `ConstPtr` while Nodes are
+    // allocated. A major that does not stamp intern holders reuses the
+    // virtualizable-identity index (`const_ptr_table::sweep_untraced` /
+    // `intern_under`). `selected_ref` is a native `ListBase*`
+    // (`Storage::new_boxed`); the extra-root still has to keep the
+    // identity intern live.
+    let program = sel_switch_port_drain();
+    aheui_jit::init_gc_subsystem();
+    let interp = aheui_runtime::value::val_to_i64(&aheuinterpreter::interp::mainloop(&program));
+    let jit = common::run(&program);
+    assert_eq!(
+        jit, interp,
+        "compiled Port drain with OP_SEL disagrees with `--jit=off`"
+    );
+    assert_eq!(
+        jit, PORT_SENTINEL as i64,
+        "the sentinel Node did not escape the OP_SEL drain"
+    );
+    common::assert_compiled("Port OP_SEL intern of selected_ref");
+}
+
+/// Sentinel that stays on the Port across every compiled iteration so a
+/// Node escapes the loop body (`linkedlist.py` `Port` still chains Nodes).
+const PORT_SENTINEL: i32 = 7;
+const PORT_FILLER: i32 = 2;
+
+/// `SEL Port; PUSH sentinel; PUSH×N filler; loop { BRPOP2; POP; PUSH 1; POP }`.
+/// Each trip nets one filler off; the sentinel Node stays at the bottom.
+fn port_push_pop_drain() -> Program {
+    let mut asm = Asm::new();
+    asm.emit(OP_SEL, VAL_PORT as i32)
+        .emit(OP_PUSH, PORT_SENTINEL)
+        .emit_n(ITERATIONS, OP_PUSH, |_| PORT_FILLER)
+        .label(LABEL_LOOP)
+        .emit(OP_BRPOP2, LABEL_END)
+        .emit(OP_POP, NONE)
+        .emit(OP_PUSH, 1)
+        .emit(OP_POP, NONE)
+        .emit(OP_JMP, LABEL_LOOP)
+        .label(LABEL_END)
+        .emit(OP_HALT, NONE);
+    asm.build()
+}
+
+/// Same Port drain, with `OP_SEL` off the Port and back each trip so the
+/// trace interns a changing native `selected_ref` (`ListBase*` inside
+/// `Box<Storage>`) next to the virtualizable identity.
+fn sel_switch_port_drain() -> Program {
+    let mut asm = Asm::new();
+    asm.emit(OP_SEL, VAL_PORT as i32)
+        .emit(OP_PUSH, PORT_SENTINEL)
+        .emit_n(ITERATIONS, OP_PUSH, |_| PORT_FILLER)
+        .label(LABEL_LOOP)
+        .emit(OP_BRPOP2, LABEL_END)
+        .emit(OP_POP, NONE)
+        .emit(OP_SEL, 0)
+        .emit(OP_SEL, VAL_PORT as i32)
+        .emit(OP_PUSH, 1)
+        .emit(OP_POP, NONE)
+        .emit(OP_JMP, LABEL_LOOP)
+        .label(LABEL_END)
+        .emit(OP_HALT, NONE);
+    asm.build()
 }

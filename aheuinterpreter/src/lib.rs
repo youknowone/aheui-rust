@@ -38,6 +38,7 @@ pub use aheui_runtime::value;
 pub mod jit;
 pub use aheui_runtime as runtime;
 pub use aheui_runtime::{Val, ahsembler};
+pub use majit_gc;
 
 /// Ordinary execution of the same portal, with tracing disabled.
 pub mod interp {
@@ -256,24 +257,42 @@ fn publish_jit_stats(
     *LAST_ABORT_REASONS.lock().unwrap() = Some(profiler);
 }
 
-#[cfg(feature = "bigint-backend")]
+#[cfg(any(feature = "bigint-backend", feature = "jit"))]
 mod bigint_gc {
-    use aheui_runtime::value::bigint::AheuiBigInt;
+    use aheui_runtime::storage::{NODE_NEXT_OFFSET, NODE_SIZE, Node};
+    use aheui_runtime::value::Val;
     use majit_gc::GcAllocator;
     use majit_gc::collector::MiniMarkGC;
-    use majit_gc::trace::TypeInfo;
+    use majit_gc::trace::{GcTypeKey, TypeInfo};
     use majit_ir::GcRef;
     use std::cell::Cell;
     use std::sync::Once;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    #[cfg(any(feature = "bigint-backend", feature = "jit"))]
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
+    #[cfg(feature = "bigint-backend")]
+    use aheui_runtime::value::bigint::AheuiBigInt;
+
+    #[cfg(feature = "bigint-backend")]
     const BIGINT_PAYLOAD_SIZE: usize = std::mem::size_of::<AheuiBigInt>();
+    #[cfg(feature = "bigint-backend")]
     const BIGINT_COLLECT_THRESHOLD: usize = 8 * 1024 * 1024;
 
+    #[cfg(feature = "bigint-backend")]
     static BIGINT_GC_TYPE_ID: AtomicU32 = AtomicU32::new(u32::MAX);
+    #[cfg(feature = "bigint-backend")]
     static BIGINT_BYTES_SINCE_COLLECT: AtomicUsize = AtomicUsize::new(0);
+    static NODE_GC_TYPE_ID: AtomicU32 = AtomicU32::new(u32::MAX);
+    #[cfg(feature = "jit")]
+    static AHEUI_STATE_GC_TYPE_ID: AtomicU32 = AtomicU32::new(u32::MAX);
+    #[cfg(feature = "jit")]
+    static AHEUI_STATE_ROOT: AtomicUsize = AtomicUsize::new(0);
     static GC_GLOBAL_INIT: Once = Once::new();
-    static BIGINT_HOOKS_INIT: Once = Once::new();
+    static HOOKS_INIT: Once = Once::new();
+    static NODE_LLTYPE: () = ();
+    #[cfg(feature = "jit")]
+    static AHEUI_STATE_LLTYPE: () = ();
 
     thread_local! {
         static GC_THREAD_REGISTERED: Cell<bool> = const { Cell::new(false) };
@@ -281,30 +300,37 @@ mod bigint_gc {
 
     pub fn init() {
         GC_GLOBAL_INIT.call_once(|| {
-            let tid = if majit_gc::gc_sync::is_initialized() {
-                // `gc_op` hands the closure a concrete `&mut MiniMarkGC`; the
-                // unsizing to `&mut dyn GcAllocator` happens at the call.
-                majit_gc::gc_sync::gc_op(|gc| {
-                    let tid = register_bigint_type(gc);
-                    // `opencoder.py` `Trace._ops`: registered on the collector the trace buffers allocate from.
-                    #[cfg(feature = "jit")]
-                    majit_metainterp::opencoder::register_trace_ops_gc_type(gc);
-                    tid
-                })
+            if majit_gc::gc_sync::is_initialized() {
+                majit_gc::gc_sync::gc_op(|gc| register_all_types(gc));
             } else {
                 let mut gc = MiniMarkGC::new();
-                let tid = register_bigint_type(&mut gc);
-                // `opencoder.py` `Trace._ops`: registered on the collector the trace buffers allocate from.
-                #[cfg(feature = "jit")]
-                majit_metainterp::opencoder::register_trace_ops_gc_type(&mut gc);
+                register_all_types(&mut gc);
                 majit_gc::gc_sync::store_singleton(Box::new(gc));
-                tid
-            };
-            BIGINT_GC_TYPE_ID.store(tid, Ordering::Release);
+            }
+            // `gc.py GcLLDescr_framework.init_size_descr` / `init_array_descr`:
+            // the collector half is installed once the singleton exists, before
+            // any SizeDescr / ArrayDescr can be minted.
+            install_collector_tid_register();
+            #[cfg(feature = "bigint-backend")]
             majit_gc::shadow_stack::register_extra_root_walker(
                 walk_aheui_bigint_roots,
                 "aheui_bigint_roots",
             );
+            majit_gc::shadow_stack::register_extra_root_walker(
+                walk_aheui_node_roots,
+                "aheui_node_roots",
+            );
+            #[cfg(feature = "jit")]
+            majit_gc::shadow_stack::register_extra_root_walker(
+                walk_aheui_state_root,
+                "aheui_state_root",
+            );
+            #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+            majit_gc::shadow_stack::register_libc_jitframe_tracer(
+                majit_backend::jitframe::jitframe_custom_trace,
+            );
+            #[cfg(feature = "jit")]
+            majit_gc::set_type_registry_close_hook(super::close_aheui_type_registry);
         });
 
         GC_THREAD_REGISTERED.with(|registered| {
@@ -315,12 +341,269 @@ mod bigint_gc {
             }
         });
 
-        BIGINT_HOOKS_INIT.call_once(|| {
-            aheui_runtime::value::register_bigint_alloc_hook(alloc_bigint_oldgen);
-            aheui_runtime::value::register_bigint_maybe_collect_hook(maybe_collect_bigints);
+        HOOKS_INIT.call_once(|| {
+            aheui_runtime::storage::register_node_alloc_hook(alloc_node_minimark);
+            #[cfg(feature = "bigint-backend")]
+            {
+                aheui_runtime::value::register_bigint_alloc_hook(alloc_bigint_oldgen);
+                aheui_runtime::value::register_bigint_maybe_collect_hook(maybe_collect_bigints);
+            }
         });
     }
 
+    fn register_all_types(gc: &mut MiniMarkGC) {
+        #[cfg(feature = "bigint-backend")]
+        {
+            let tid = register_bigint_type(gc);
+            BIGINT_GC_TYPE_ID.store(tid, Ordering::Release);
+        }
+        // `gctypelayout.py TypeLayoutBuilder.get_type_id`: one id per
+        // lltype. `Node.value` is a tagged `Val`, not a GC pointer. Only
+        // `next` is.
+        let node_tid = gc.get_type_id(GcTypeKey::of(&NODE_LLTYPE), || {
+            TypeInfo::with_gc_ptrs(NODE_SIZE, vec![NODE_NEXT_OFFSET])
+        });
+        NODE_GC_TYPE_ID.store(node_tid, Ordering::Release);
+        #[cfg(feature = "jit")]
+        {
+            // The virtualizable is a MiniMark old-gen object so
+            // `interned_size_descr_tokens`'s `is_gc_managed = true` is
+            // truthful: `COND_CALL_GC_WB` / `GUARD_GC_TYPE` read a real
+            // header. The interned SizeDescr lists `vals`, `depths`,
+            // `selected_ref`, `storage_ref` as `gc_fielddescrs`; those
+            // hold native non-MiniMark pointers (`VirtArray` blocks, and
+            // `ListBase*` / `Storage*` into the native `Box<Storage>`), so
+            // this allocation uses `TypeInfo::simple`
+            // (`gctypelayout.py TypeLayoutBuilder.get_type_id` on
+            // `AHEUI_STATE_LLTYPE`) rather than the descr's tid.
+            let state_tid = gc.get_type_id(GcTypeKey::of(&AHEUI_STATE_LLTYPE), || {
+                TypeInfo::simple(std::mem::size_of::<super::AheuiState>())
+            });
+            AHEUI_STATE_GC_TYPE_ID.store(state_tid, Ordering::Release);
+        }
+        #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+        {
+            majit_metainterp::register_active_backend_jitframe_gc_type(gc);
+        }
+        #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+        {
+            // `opencoder.py` `Trace._ops`: registered on the collector the
+            // trace buffers allocate from. Native JITFRAME registration
+            // already includes this pass.
+            majit_metainterp::opencoder::register_trace_ops_gc_type(gc);
+        }
+    }
+
+    pub(super) fn node_type_id() -> u32 {
+        NODE_GC_TYPE_ID.load(Ordering::Acquire)
+    }
+
+    /// `gc.py GcLLDescr_framework.init_size_descr` / `init_array_descr` at mint.
+    ///
+    /// Same shape as pyre `install_collector_tid_register`: later
+    /// `get_size_descr` / `get_array_descr` stamp without a census.
+    fn install_collector_tid_register() {
+        majit_ir::descr::gc_cache()
+            .lock()
+            .set_collector_tid_register(
+                Some(register_struct_tid_now),
+                Some(register_array_tid_now),
+            );
+    }
+
+    /// `TypeLayoutBuilder.get_type_id` by layout: reuse
+    /// `TypeRegistry::find_fixed_type` else `register_type`.
+    fn register_struct_tid_now(size: usize, offsets: Vec<usize>) -> u32 {
+        if !majit_gc::gc_sync::is_initialized() {
+            return 0;
+        }
+        majit_gc::gc_sync::gc_op(|gc| {
+            if let Some(tid) = gc.types.find_fixed_type(size, &offsets) {
+                return tid;
+            }
+            gc.register_type(TypeInfo::with_gc_ptrs(size, offsets))
+        })
+    }
+
+    /// pyre `register_array_layout`: `find_varsize_type` reuse else
+    /// `register_type`.
+    fn register_array_tid_now(
+        base_size: usize,
+        item_size: usize,
+        len_offset: usize,
+        item_gc_offsets: Vec<usize>,
+        is_ptr: bool,
+    ) -> u32 {
+        if !majit_gc::gc_sync::is_initialized() {
+            return majit_ir::descr::UNSET_GC_TYPE_ID;
+        }
+        majit_gc::gc_sync::gc_op(|gc| {
+            register_array_layout(
+                gc,
+                base_size,
+                item_size,
+                len_offset,
+                item_gc_offsets,
+                is_ptr,
+            )
+        })
+    }
+
+    fn register_array_layout(
+        gc: &mut MiniMarkGC,
+        base_size: usize,
+        item_size: usize,
+        len_offset: usize,
+        item_gc_offsets: Vec<usize>,
+        is_ptr: bool,
+    ) -> u32 {
+        let var_offsets = if !item_gc_offsets.is_empty() {
+            item_gc_offsets
+        } else if is_ptr {
+            vec![0]
+        } else {
+            Vec::new()
+        };
+        if let Some(tid) =
+            gc.types
+                .find_varsize_type(base_size, item_size, len_offset, &var_offsets)
+        {
+            return tid;
+        }
+        gc.register_type(TypeInfo::varsize_with_gc_ptr_offsets(
+            base_size,
+            item_size,
+            len_offset,
+            var_offsets,
+            Vec::new(),
+        ))
+    }
+
+    fn alloc_node_minimark(value: Val, next: *mut Node) -> *mut Node {
+        let tid = node_type_id();
+        if tid == u32::MAX {
+            panic!("alloc_node: Node collector tid is unset; init MiniMark first");
+        }
+
+        let mut next_root = GcRef(next as usize);
+        let mut needs_write_barrier = false;
+        let raw = majit_gc::gc_sync::gc_op(|gc| unsafe {
+            gc.alloc_nursery_collecting_typed_rooted(
+                tid,
+                NODE_SIZE,
+                &mut next_root,
+                &mut needs_write_barrier,
+            )
+        });
+        if raw.is_null() {
+            std::alloc::handle_alloc_error(
+                std::alloc::Layout::from_size_align(NODE_SIZE, 8).expect("Node layout"),
+            );
+        }
+        let node = raw.0 as *mut Node;
+        unsafe {
+            (*node).value = value;
+            (*node).next = next_root.0 as *mut Node;
+        }
+        if needs_write_barrier {
+            majit_gc::gc_sync::gc_op(|gc| gc.write_barrier(raw));
+        }
+        node
+    }
+
+    fn walk_aheui_node_roots(visit: &mut dyn FnMut(&mut GcRef)) {
+        aheui_runtime::storage::walk_node_root_slots(&mut |slot| {
+            let mut root = GcRef(unsafe { *slot } as usize);
+            visit(&mut root);
+            unsafe {
+                *slot = root.0 as *mut Node;
+            }
+        });
+    }
+
+    #[cfg(feature = "jit")]
+    fn walk_aheui_state_root(visit: &mut dyn FnMut(&mut GcRef)) {
+        let addr = AHEUI_STATE_ROOT.load(Ordering::Relaxed);
+        if addr != 0 {
+            let mut root = GcRef(addr);
+            visit(&mut root);
+            AHEUI_STATE_ROOT.store(root.0, Ordering::Relaxed);
+        }
+    }
+
+    /// Place `AheuiState` in MiniMark old-gen. `Storage` is a native
+    /// `Box` (`aheui.py` `mainloop` holds `storage` as a separate object),
+    /// so `storage_ref` / `selected_ref` sit outside every MiniMark range
+    /// (`OldGen::contains` / `is_managed_heap_object`).
+    #[cfg(feature = "jit")]
+    pub(super) fn place_aheui_state(value: super::AheuiState) -> *mut super::AheuiState {
+        let tid = AHEUI_STATE_GC_TYPE_ID.load(Ordering::Acquire);
+        if tid == u32::MAX {
+            panic!("place_aheui_state: AheuiState collector tid is unset; init MiniMark first");
+        }
+        let size = std::mem::size_of::<super::AheuiState>();
+        let raw = majit_gc::gc_sync::gc_op(|gc| gc.alloc_oldgen_typed(tid, size));
+        if raw.is_null() {
+            std::alloc::handle_alloc_error(
+                std::alloc::Layout::from_size_align(size, 8).expect("AheuiState layout"),
+            );
+        }
+        let ptr = raw.0 as *mut super::AheuiState;
+        unsafe {
+            std::ptr::write(ptr, value);
+        }
+        AHEUI_STATE_ROOT.store(raw.0, Ordering::Release);
+        ptr
+    }
+
+    #[cfg(feature = "jit")]
+    pub(super) fn clear_aheui_state_root(ptr: *mut super::AheuiState) {
+        let addr = ptr as usize;
+        let _ = AHEUI_STATE_ROOT.compare_exchange(addr, 0, Ordering::Release, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "jit")]
+    pub(super) fn alloc_gc_struct_no_collect(size: usize, type_id: u32) -> i64 {
+        assert!(
+            type_id != 0 && type_id != u32::MAX,
+            "bh_new: SizeDescr.tid is not a collector id (gc.py \
+             GcLLDescr_framework.init_size_descr / TypeLayoutBuilder.get_type_id)"
+        );
+        let raw = majit_gc::gc_sync::gc_op(|gc| gc.alloc_nursery_no_collect_typed(type_id, size));
+        if raw.is_null() {
+            std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align(size, 8).unwrap());
+        }
+        raw.0 as i64
+    }
+
+    /// Kind-0 / EffectInfo mints that skipped mint-time `init_size_descr`
+    /// (no collector yet). `ensure_type_registry_closed` runs this before
+    /// `freeze_types`.
+    #[cfg(feature = "jit")]
+    pub(super) fn drain_unresolved_gccache_tids() {
+        if !majit_gc::gc_sync::is_initialized() {
+            return;
+        }
+        assert!(
+            !majit_gc::gc_sync::gc_query_reentrant(|gc| gc.types.is_frozen()),
+            "drain_unresolved_gccache_tids: synthetic struct tids must be \
+             registered while the type registry is still open; \
+             set_type_registry_close_hook runs this before freeze_types"
+        );
+        let mut cache = majit_ir::descr::gc_cache().lock();
+        cache.register_unresolved_struct_tids(register_struct_tid_now);
+        cache.register_unresolved_array_tids(register_array_tid_now);
+    }
+
+    #[cfg(feature = "jit")]
+    pub(super) fn write_barrier(addr: usize) {
+        if addr == 0 {
+            return;
+        }
+        majit_gc::gc_sync::gc_op(|gc| gc.write_barrier(GcRef(addr)));
+    }
+
+    #[cfg(feature = "bigint-backend")]
     fn register_bigint_type(gc: &mut dyn GcAllocator) -> u32 {
         gc.register_type(TypeInfo::with_destructor(
             BIGINT_PAYLOAD_SIZE,
@@ -328,6 +611,7 @@ mod bigint_gc {
         ))
     }
 
+    #[cfg(feature = "bigint-backend")]
     fn alloc_bigint_oldgen(value: AheuiBigInt) -> *mut AheuiBigInt {
         let tid = BIGINT_GC_TYPE_ID.load(Ordering::Acquire);
         if tid == u32::MAX {
@@ -357,6 +641,7 @@ mod bigint_gc {
         raw.0 as *mut AheuiBigInt
     }
 
+    #[cfg(feature = "bigint-backend")]
     fn maybe_collect_bigints() {
         // `alloc_bigint_oldgen` reaches this directly rather than through
         // `value::maybe_collect_bigints`, so the suppression has to be read
@@ -398,7 +683,7 @@ mod bigint_gc {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bigint-backend"))]
     mod tests {
         use super::*;
 
@@ -428,10 +713,12 @@ mod bigint_gc {
         }
     }
 
+    #[cfg(feature = "bigint-backend")]
     unsafe fn bigint_destructor(addr: usize) {
         unsafe { std::ptr::drop_in_place(addr as *mut AheuiBigInt) }
     }
 
+    #[cfg(feature = "bigint-backend")]
     fn bigint_external_bytes(value: &AheuiBigInt) -> usize {
         let bits = value.bits();
         if bits <= 64 {
@@ -442,7 +729,7 @@ mod bigint_gc {
     }
 }
 
-#[cfg(not(feature = "bigint-backend"))]
+#[cfg(not(any(feature = "bigint-backend", feature = "jit")))]
 mod bigint_gc {
     pub fn init() {}
 }
@@ -484,6 +771,15 @@ pub fn wasm_bridge_diag_summary() -> String {
 
 pub fn init_gc_subsystem() {
     bigint_gc::init();
+    // `llmodel.py AbstractLLCPU.__init__` reads the already-installed descr.
+    // `jitframe_facts_at_cpu_init` snapshots `install_gc_standalone`; a CPU
+    // built before that publish keeps `JitframeDescrFacts::HOST` for its
+    // life, so `execute_token` mints off-GC frames while
+    // `malloc_jitframe_no_collect` (`llmodel.py realloc_frame`) still uses
+    // MiniMark's JITFRAME id. pyre `init_gc_subsystem` installs the backend
+    // before `JitDriver::new`.
+    #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+    majit_metainterp::install_active_backend_gc_standalone();
     #[cfg(all(feature = "jit", target_arch = "wasm32", feature = "wasm-host"))]
     majit_backend_wasm::install_residual_host_call();
     #[cfg(all(feature = "jit", target_arch = "wasm32"))]
@@ -559,17 +855,10 @@ fn check_chains_enabled() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("AHEUI_CHECK_CHAINS").is_some())
 }
 
-/// Cumulative ceiling on the oversized `alloc_zeroed` fallback.
+/// GC allocator for blackhole materialization of virtual `Node` values.
 ///
-/// It applies only there. Node-sized allocations go to the nursery, which
-/// self-bounds through its own chunk cap, and a running program allocates far
-/// more than this in nodes over its lifetime — each freed and reused — so a
-/// cumulative cap on the node path would fail spuriously.
-#[cfg(feature = "jit")]
-const JIT_ALLOC_LIMIT: usize = 256 * 1024 * 1024;
-
-/// GC allocator for JIT-compiled `New()` ops, delegating to the global nursery
-/// so alloc and free share the pool the interpreter path uses.
+/// MiniMark is the process singleton (`install_gc_standalone`); this only
+/// answers `resume.py` `bh_new` / `bh_setfield_gc_*`.
 #[cfg(feature = "jit")]
 struct AheuiBlackholeAllocator;
 
@@ -580,12 +869,12 @@ impl majit_metainterp::resume::BlackholeAllocator for AheuiBlackholeAllocator {
             .as_size_descr()
             .expect("aheui bh_new: not a SizeDescr");
         let size = sd.size();
-        if size <= aheui_runtime::storage::NODE_SIZE {
-            aheui_runtime::storage::alloc_node_raw() as i64
-        } else {
-            let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
-            unsafe { std::alloc::alloc_zeroed(layout) as i64 }
+        if sd.is_gc_managed() && !sd.headerless() {
+            majit_ir::descr::assert_size_tid_for_malloc(sd.cache_key(), sd.type_id(), "bh_new");
+            return bigint_gc::alloc_gc_struct_no_collect(size, sd.type_id());
         }
+        let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
+        unsafe { std::alloc::alloc_zeroed(layout) as i64 }
     }
 
     /// `llmodel.py bh_setfield_gc_i` — the store takes the field's
@@ -611,10 +900,9 @@ impl majit_metainterp::resume::BlackholeAllocator for AheuiBlackholeAllocator {
     /// `llmodel.py bh_setfield_gc_r` — pointer width, no size.
     ///
     /// `write_ref_at_mem` documents that its caller owes the barrier
-    /// upstream's `llop.raw_store` rewrite would have carried. This
-    /// collector has no generational barrier to owe — its `write_barrier`
-    /// is a no-op — so the bare store is the whole operation.
+    /// upstream's `llop.raw_store` rewrite would have carried.
     fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
+        bigint_gc::write_barrier(struct_ptr as usize);
         // SAFETY: see `bh_setfield_gc_i`.
         unsafe {
             majit_backend::llmodel::write_ref_at_mem(
@@ -639,140 +927,6 @@ impl majit_metainterp::resume::BlackholeAllocator for AheuiBlackholeAllocator {
             )
         };
     }
-}
-
-#[cfg(feature = "jit")]
-struct NurseryGcAllocator {
-    oversized_allocated: usize,
-}
-
-#[cfg(feature = "jit")]
-impl NurseryGcAllocator {
-    fn new() -> Self {
-        Self {
-            oversized_allocated: 0,
-        }
-    }
-}
-
-#[cfg(feature = "jit")]
-impl majit_gc::GcAllocator for NurseryGcAllocator {
-    fn alloc_nursery(&mut self, size: usize) -> majit_ir::GcRef {
-        if size <= aheui_runtime::storage::NODE_SIZE {
-            let node = aheui_runtime::storage::alloc_node_raw();
-            majit_ir::GcRef(node as usize)
-        } else {
-            self.oversized_allocated += size;
-            if self.oversized_allocated > JIT_ALLOC_LIMIT {
-                // Return NULL to signal allocation failure — compiled code
-                // will hit a guard and fall back to the interpreter.
-                return majit_ir::GcRef::NULL;
-            }
-            let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
-            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-            majit_ir::GcRef(ptr as usize)
-        }
-    }
-    fn alloc_nursery_headerless(&mut self, size: usize) -> majit_ir::GcRef {
-        // Headerless-aware: aheui's node nursery is collected by its own
-        // copying node GC and handles raw 16B nodes without MiniMark headers.
-        self.alloc_nursery(size)
-    }
-    /// Serves the metainterp's jitcode tracer, which runs `BC_NEW` for a
-    /// `Node` while holding raw node pointers in its own register bank. That
-    /// bank is in no root set, so the nursery has to grow rather than evacuate.
-    fn alloc_nursery_headerless_no_collect(&mut self, size: usize) -> majit_ir::GcRef {
-        if size <= aheui_runtime::storage::NODE_SIZE {
-            let node = aheui_runtime::storage::alloc_node_raw_no_collect();
-            majit_ir::GcRef(node as usize)
-        } else {
-            // Oversized is a plain `alloc_zeroed`, which does not collect
-            // either. It is also outside the node nursery and therefore
-            // invisible to the copying collector, which is only sound while
-            // every headerless struct fits a `Node`; a larger one would have to
-            // grow the nursery's own allocator instead.
-            self.alloc_nursery(size)
-        }
-    }
-    fn alloc_nursery_no_collect(&mut self, size: usize) -> majit_ir::GcRef {
-        self.alloc_nursery(size)
-    }
-    fn alloc_varsize(
-        &mut self,
-        base_size: usize,
-        item_size: usize,
-        length: usize,
-    ) -> majit_ir::GcRef {
-        self.alloc_nursery(base_size + item_size * length)
-    }
-    fn alloc_varsize_no_collect(
-        &mut self,
-        base_size: usize,
-        item_size: usize,
-        length: usize,
-    ) -> majit_ir::GcRef {
-        self.alloc_varsize(base_size, item_size, length)
-    }
-    fn write_barrier(&mut self, _obj: majit_ir::GcRef) {}
-    fn jit_remember_young_pointer_from_array(&mut self, _obj: majit_ir::GcRef) {}
-    fn remember_young_pointer_from_array2(
-        &mut self,
-        _obj: majit_ir::GcRef,
-        _index: usize,
-        _card_page_shift: u32,
-    ) {
-    }
-    fn collect_nursery(&mut self) {}
-    fn collect_full(&mut self) {}
-    fn nursery_free(&self) -> *mut u8 {
-        std::ptr::null_mut()
-    }
-    fn nursery_top(&self) -> *const u8 {
-        std::ptr::null()
-    }
-    /// nursery_free_addr / nursery_top_addr expose the bump-pointer slot
-    /// addresses to the JIT-emitted inline allocator so a compiled
-    /// alloc-fast-path can bump `free` toward `end` inline and cond-call the
-    /// slowpath only on nursery exhaustion.
-    fn nursery_free_addr(&self) -> usize {
-        aheui_runtime::storage::nursery_bump_addrs().0
-    }
-    fn nursery_top_addr(&self) -> usize {
-        aheui_runtime::storage::nursery_bump_addrs().1
-    }
-    fn nursery_recycle_list_addr(&self) -> usize {
-        aheui_runtime::storage::nursery_free_list_addr()
-    }
-    fn nursery_recycle_window_addr(&self) -> usize {
-        aheui_runtime::storage::nursery_recycle_window_addr()
-    }
-    fn max_nursery_object_size(&self) -> usize {
-        usize::MAX
-    }
-}
-
-#[cfg(feature = "jit")]
-fn register_aheui_copying_gc_jit_roots() {
-    majit_gc::shadow_stack::register_libc_jitframe_tracer(
-        majit_backend::jitframe::jitframe_custom_trace,
-    );
-    let hook: aheui_runtime::storage::NodeRootWalkHook = walk_aheui_jit_node_roots;
-    aheui_runtime::storage::NODE_ROOT_WALK_HOOK
-        .store(hook as usize, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(feature = "jit")]
-fn walk_aheui_jit_node_roots(
-    visit_node_slot: &mut dyn FnMut(*mut *mut aheui_runtime::storage::linkedlist::Node),
-) {
-    majit_gc::shadow_stack::walk_jit_roots(|slot| {
-        visit_node_slot(
-            slot as *mut majit_ir::GcRef as *mut *mut aheui_runtime::storage::linkedlist::Node,
-        );
-    });
-
-    // This hook enumerates JIT stack and deadframe node references. MiniMarkGC walks
-    // Aheui bignums held by majit's extra-root set separately.
 }
 
 static SPDIAG_TRACE_OPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1010,7 +1164,10 @@ fn kind_of(value: usize, bands: usize) -> usize {
 ///   sits beside `selected` because `refresh_selected_ref` has to run whenever
 ///   `selected` changes.
 struct AheuiState {
-    storage: Storage,
+    /// Native `Storage` (`aheui.py` `mainloop` `storage = Storage()`).
+    /// Not inlined into this MiniMark object: `storage_ref` /
+    /// `selected_ref` must sit outside `OldGen::contains`.
+    storage: Box<Storage>,
     /// The top operand words of every pool, `bands * cap` of them.
     ///
     /// Index `i * cap + (h & cap_mask)` is pool `i`'s element at absolute
@@ -1030,11 +1187,13 @@ struct AheuiState {
     /// its operands at a fixed literal offset from it.
     stacksize: i64,
     /// `state.storage.pools[selected]` packed as `usize`; the `state_fields`
-    /// block below tracks it as `ref(ListBase)`.
+    /// block below tracks it as `ref(ListBase)`. Points at a `ListBase`
+    /// inside the native `Box<Storage>`, never into this MiniMark object.
     selected_ref: usize,
-    /// `&mut state.storage as *mut Storage` packed as `usize` — the base the
+    /// `&mut *state.storage as *mut Storage` packed as `usize` — the base the
     /// contiguous `pools: [*mut ListBase; N]` array is read off, and the sole
-    /// carrier of the storage pointer.
+    /// carrier of the storage pointer. The `Box` heap is native, so MiniMark's
+    /// `is_managed_heap_object` skips it.
     storage_ref: usize,
 }
 
@@ -1046,6 +1205,17 @@ impl AheuiState {
         // that index embeds, so the JIT reads `head` and `size` straight off
         // it without a further step.
         self.selected_ref = self.storage.get_list_ptr(self.selected) as usize;
+        debug_assert_native_storage_ptr(self.selected_ref);
+    }
+
+    /// Point `storage_ref` at the native `Box<Storage>` payload and rebind
+    /// `selected_ref`. The Box heap is outside MiniMark; the generated JIT
+    /// reads these same addresses (`storage_ref: ref(Storage)`,
+    /// `pool_arrays` / `jit_sel_get_ref`).
+    fn bind_storage_ref(&mut self) {
+        self.storage_ref = (&mut *self.storage) as *mut Storage as usize;
+        debug_assert_native_storage_ptr(self.storage_ref);
+        self.refresh_selected_ref();
     }
 
     /// rpaheui: selected.push/pop/add — polymorphic dispatch (Stack/Queue/Port).
@@ -1160,8 +1330,7 @@ impl AheuiState {
             PRE_WALK_SNAPSHOT.with(|s| eprintln!("@@@SPDIAG pre-walk-snapshot{}", s.borrow()));
             SPDIAG_TRACE_OPS.store(300, std::sync::atomic::Ordering::Relaxed);
         }
-        self.storage_ref = &mut self.storage as *mut Storage as usize;
-        self.refresh_selected_ref();
+        self.bind_storage_ref();
         // Recover does not receive the green pc/program, so it cannot name
         // only the current OP_MOV operand. Check every storage; this
         // includes any OP_MOV target distinct from `selected`, and the
@@ -1190,6 +1359,54 @@ impl AheuiState {
         // this hook runs, so for a banded pool it is already the answer.
         if self.selected >= BAND_COUNT.load(std::sync::atomic::Ordering::Relaxed) {
             self.stacksize = self.storage.len_at(self.selected) as i64;
+        }
+    }
+}
+
+/// `set_type_registry_close_hook`: drain Size/Array descrs minted before
+/// the collector existed. Callbacks are the same fns
+/// `set_collector_tid_register` installed (`gc.py init_size_descr` /
+/// `init_array_descr`).
+#[cfg(feature = "jit")]
+fn close_aheui_type_registry() {
+    bigint_gc::drain_unresolved_gccache_tids();
+}
+
+#[cfg(feature = "jit")]
+struct AheuiStateGcGuard(*mut AheuiState);
+
+#[cfg(feature = "jit")]
+impl AheuiStateGcGuard {
+    fn as_mut_ptr(&self) -> *mut AheuiState {
+        self.0
+    }
+
+    fn payload(&mut self) -> &mut AheuiState {
+        unsafe { &mut *self.0 }
+    }
+}
+
+#[cfg(feature = "jit")]
+impl std::ops::Deref for AheuiStateGcGuard {
+    type Target = AheuiState;
+    fn deref(&self) -> &AheuiState {
+        unsafe { &*self.0 }
+    }
+}
+
+#[cfg(feature = "jit")]
+impl std::ops::DerefMut for AheuiStateGcGuard {
+    fn deref_mut(&mut self) -> &mut AheuiState {
+        unsafe { &mut *self.0 }
+    }
+}
+
+#[cfg(feature = "jit")]
+impl Drop for AheuiStateGcGuard {
+    fn drop(&mut self) {
+        bigint_gc::clear_aheui_state_root(self.0);
+        unsafe {
+            std::ptr::drop_in_place(self.0);
         }
     }
 }
@@ -1376,21 +1593,6 @@ fn jit_bigint_mode() -> i64 {
     aheui_runtime::value::bigint_mode() as i64
 }
 
-// Local JIT wrappers for node allocation and value comparison.
-// Local wrappers for functions in aheui_runtime whose `__majit_call_policy_*`
-// probes the macro generates in the LOCAL scope.  Calling `lj::alloc_node_jit`
-// directly would look for the probe in the `lj` module, which doesn't exist.
-
-#[inline(always)]
-fn jit_alloc_node(value: Val, next: usize) -> usize {
-    aheui_runtime::storage::linkedlist_jit::alloc_node_jit(value, next)
-}
-
-#[inline(always)]
-fn jit_free_node(node: usize) {
-    aheui_runtime::storage::linkedlist_jit::free_node_jit(node)
-}
-
 /// Pipeline jitcode resolver for `inline_pipeline_*` call policies.
 /// The `#[jit_interp]` macro's dispatch JitCode builder calls this to
 /// resolve a function name (e.g. `"val_add"`) to the pipeline-built
@@ -1417,16 +1619,19 @@ fn __majit_pipeline_liveness_prebuild(assembler: &mut majit_metainterp::Assemble
 // optimiser never emits a contradictory `guard_value(selected)` and the loop
 // closes through the real back-edge.
 //
-// Only push and dup survive, and for two independent reasons. OP_MOV names its
-// target with a per-opcode operand rather than `selected` (aheui.py
-// `storage[val].push(r)`), so nothing has resolved it to a concrete list. And
-// `Port::push`/`Port::dup` are the only two storage methods Port does not
-// share with the `LinkedList` implementation (`last_push`), so the port takes
-// this path for them while the `is_queue` / `selected == VAL_PORT` split hands
-// every other op a monomorphic `selected_ref` helper.
+// OP_MOV names its target with a per-opcode operand (aheui.py
+// `storage[val].push(r)`). `Port::push` / `Port::dup` write `last_push`.
+// KIND_PORT pop is residual too: OP_PUSH is an opaque CALL, and an inlined
+// `pop_base_known_nonempty` GETFIELD of `ListBase.head` is a different
+// FieldDescr identity (`queue_swap_after_head_write`), so both CALLs share
+// `residual_writes` on `selected_ref.head` / `size`.
 extern "C" fn jit_storage_push(pool_ptr: usize, target: usize, value: Val) {
     let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
     storage.dispatch_mut(target).push(value);
+}
+extern "C" fn jit_storage_pop(pool_ptr: usize, target: usize) -> Val {
+    let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
+    storage.dispatch_mut(target).pop()
 }
 extern "C" fn jit_storage_dup(pool_ptr: usize, target: usize) {
     let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
@@ -1555,8 +1760,31 @@ fn maybe_spdiag_resume_op(pc: usize, op: u8, stackok: bool, state: &AheuiState) 
 
 #[cfg_attr(feature = "jit", majit_macros::dont_look_inside_cannot_raise)]
 fn jit_sel_get_ref(pool_ptr: usize, selected: usize) -> usize {
+    debug_assert_native_storage_ptr(pool_ptr);
     let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
-    storage.get_list_ptr(selected) as usize
+    let selected_ref = storage.get_list_ptr(selected) as usize;
+    debug_assert_native_storage_ptr(selected_ref);
+    selected_ref
+}
+
+/// `storage_ref` / `selected_ref` must not be interior MiniMark pointers.
+/// `OldGen::contains` is a page-range test (`ac.contains(header)`), so an
+/// inlined `Storage` would pass `is_managed_heap_object` and a major that
+/// visits the ref would treat 8 bytes before it as a header.
+fn debug_assert_native_storage_ptr(addr: usize) {
+    #[cfg(feature = "jit")]
+    {
+        debug_assert!(addr != 0, "JIT-visible storage pointer is null");
+        debug_assert!(
+            !majit_gc::gc_sync::is_initialized()
+                || !majit_gc::gc_sync::gc_query_reentrant(|gc| gc.is_managed_heap_object(addr)),
+            "JIT-visible storage pointer {addr:#x} is interior to a MiniMark object"
+        );
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        let _ = addr;
+    }
 }
 
 fn jit_stacksize_delta(op: usize) -> i64 {
@@ -1586,21 +1814,35 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
 // - selected = red variable dispatched through the live storage index
 // - push/pop = Node allocation/deallocation (OptVirtualize target)
 
+/// `history.py` `ConstPtr.value` is a MiniMark field of the box. regex
+/// `Matcher.walk_match_roots` publishes `JitDriver::walk_const_ptr_holders`
+/// so `const_ptr_table::trace_index` stamps intern slots through
+/// `begin_major_live` / `sweep_untraced`.
+#[cfg(feature = "jit")]
+unsafe fn walk_aheui_const_ptr_holders(
+    data: *const (),
+    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
+) {
+    let driver = unsafe { &mut *(data as *mut majit_meta::JitDriver<AheuiState>) };
+    driver.walk_const_ptr_holders(visitor);
+}
+
 #[majit_macros::jit_interp(
     trace_cfg = (feature = "jit"),
     state = AheuiState,
     env = Program,
     // RPython parity: rpaheui/aheui/aheui.py reds=['stacksize','storage','selected'].
     // Storage is the polymorphic 28-slot pool that cannot be flattened
-    // as ints — declared `opaque(Storage)` so the macro carries it on
-    // the state struct without enumerating any inputarg/fail_arg/Sym slot
-    // for it. Pool/selected raw-pointer handles are also opaque (single
-    // GcRef word each); polymorphic dispatch into Stack/Queue/Port goes
-    // through `selected_dispatch_mut()`; `handle_regular_indirect_call`
-    // preserves the live receiver, guards its concrete value, and emits the
-    // residual call.
+    // as ints — a native `Box` (`aheui.py` `mainloop` `storage = Storage()`),
+    // declared `opaque` so the macro carries it on the state struct without
+    // enumerating any inputarg/fail_arg/Sym slot for it. The JIT reaches the
+    // payload through `storage_ref: ref(Storage)` / `pool_arrays`.
+    // Polymorphic dispatch into Stack/Queue/Port goes through
+    // `selected_dispatch_mut()`; `handle_regular_indirect_call` preserves
+    // the live receiver, guards its concrete value, and emits the residual
+    // call.
     state_fields = {
-        storage: opaque(aheui_runtime::storage::Storage),
+        storage: opaque(Box<aheui_runtime::storage::Storage>),
         // The operand words and depths, as virtualizable arrays.
         // `pyjitpl.py _get_arrayitem_vable_index` promotes the index
         // of a virtualizable array access and then answers from
@@ -1675,8 +1917,6 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
         aheui_runtime::storage::linkedlist::Queue::base => aheui_runtime::storage::linkedlist::ListBase,
         aheui_runtime::storage::linkedlist::Port::base => aheui_runtime::storage::linkedlist::ListBase,
     },
-    struct_allocs = { aheui_runtime::storage::linkedlist::Node => jit_alloc_node },
-    headerless_structs = { aheui_runtime::storage::linkedlist::Node },
     io_shims = {
         aheui_io::output_write_number => jit_write_number,
         aheui_io::output_write_utf8 => jit_write_utf8,
@@ -1757,6 +1997,7 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
         lj::queue_mod_raw => inline_void,
         lj::queue_cmp_raw => inline_void,
         jit_storage_push => residual_void,
+        jit_storage_pop => residual_int,
         jit_storage_dup => residual_void,
         jit_storage_add => residual_void,
         jit_storage_sub => residual_void,
@@ -1780,7 +2021,6 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
         jit_sel_get_ref => elidable_ref_cannot_raise_wrapped,
         jit_stacksize_delta => elidable_int_cannot_raise,
         jit_effective_stacksize_delta => elidable_int_cannot_raise,
-        jit_free_node => concrete_only_void,
         val_add => elidable_int,
         val_sub => elidable_int,
         val_mul => elidable_int,
@@ -1801,12 +2041,12 @@ fn jit_effective_stacksize_delta(op: usize, stackok: i64) -> i64 {
     // an extra reload is harmless, a missing invalidation is not.
     residual_writes = {
         selected_ref.size => [
-            jit_storage_push, jit_storage_dup,
+            jit_storage_push, jit_storage_pop, jit_storage_dup,
             jit_storage_add, jit_storage_sub, jit_storage_mul,
             jit_storage_div, jit_storage_mod, jit_storage_cmp,
         ],
         selected_ref.head => [
-            jit_storage_push, jit_storage_dup,
+            jit_storage_push, jit_storage_pop, jit_storage_dup,
             jit_storage_add, jit_storage_sub, jit_storage_mul,
             jit_storage_div, jit_storage_mod, jit_storage_cmp,
         ],
@@ -1872,20 +2112,18 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
 
     #[cfg(feature = "jit")]
     let mut driver = {
+        // `install_gc_standalone` before `AbstractLLCPU.__init__`
+        // (`jitframe_facts_at_cpu_init`). MiniMark is the process singleton;
+        // a boxed allocator would shadow it (`with_dynasm_active_gc` prefers
+        // the box). A later install republishes the same facts.
+        #[cfg(not(target_arch = "wasm32"))]
+        majit_metainterp::install_active_backend_gc_standalone();
         let mut driver: majit_meta::JitDriver<AheuiState> =
             majit_meta::JitDriver::new(threshold.unwrap_or(0));
-
-        // Register the nursery-backed GC allocator for JIT-compiled New() ops.
-        // Linked-list nodes (Node) share the interpreter's nursery pool, so
-        // compiled `New` allocation must route through this allocator rather
-        // than `libc::malloc`; the copying collector only knows how to forward
-        // nodes allocated from nursery chunks.
-        let gc = Box::new(NurseryGcAllocator::new());
-        driver.meta_interp_mut().backend_mut().set_gc_allocator(gc);
         driver.meta_interp_mut().backend_mut().set_new_via_gc(true);
-        // `resume.py` materializes virtual headerless `Node` values during
-        // guard-failure deoptimization. The blackhole allocator must do the same or
-        // a virtual node becomes a null head while the recorded size stays nonzero.
+        // `resume.py` materializes virtual `Node` values during guard-failure
+        // deoptimization. The blackhole allocator must allocate the same typed
+        // MiniMark objects the interpreter path does.
         driver.register_blackhole_allocator(AheuiBlackholeAllocator);
 
         if let Some(limit) = trace_limit_override() {
@@ -1931,6 +2169,25 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         }
         driver
     };
+    // regex `Matcher.register_gc_roots`: the portal `JitDriver` holds the
+    // in-flight `ConstPtr` indexes (`initial_inputarg_consts`, recorder,
+    // compile snapshot). `const_ptr_table` is not a root on its own; a
+    // major that does not stamp those holders `sweep_untraced`s the
+    // virtualizable identity intern and `intern_under` reuses the index
+    // for a later `ConstPtr` (historically interior `selected_ref`). The
+    // driver is this frame's local, so
+    // the published address stays valid until the guard drops.
+    #[cfg(feature = "jit")]
+    let _const_ptr_holders = {
+        let data = std::ptr::addr_of_mut!(driver) as *const ();
+        unsafe {
+            majit_gc::shadow_stack::MutatorExtraAreaGuard::permanent(
+                walk_aheui_const_ptr_holders,
+                data,
+                "const_ptr_holders",
+            )
+        }
+    };
     #[cfg(feature = "jit")]
     let user_cap = USER_JIT_PARAMS.lock().unwrap().stack_cap;
     #[cfg(not(feature = "jit"))]
@@ -1955,8 +2212,8 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         CAP_SELECTED.store(cap, std::sync::atomic::Ordering::Relaxed);
     }
     // rpaheui/aheui/aheui.py: reds=['stacksize','storage','selected']
-    let mut state = AheuiState {
-        storage: Storage::new(),
+    let constructed = AheuiState {
+        storage: Storage::new_boxed(),
         vals: band_array(0i64, banded_pool_count(program) * cap_selected()),
         // Sized like `vals`, not `STORAGE_COUNT`: every read and write of a
         // depth is gated on `< bands`, and `bands` never exceeds the banded
@@ -1969,8 +2226,31 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         selected_ref: 0,
         storage_ref: 0,
     };
+    // The jit_interp SizeDescr for this virtualizable is `is_gc_managed`.
+    // MiniMark old-gen gives it a real header so `COND_CALL_GC_WB` /
+    // `GUARD_GC_TYPE` read a type id. `Storage` is a native Box, so
+    // `storage_ref` / `selected_ref` sit outside MiniMark
+    // (`OldGen::contains` / `is_managed_heap_object`).
+    // `jit_interp` splice `&mut #state` into `JitState` bounds, so the
+    // binding cannot be `&mut AheuiState`. The MiniMark object is the
+    // live virtualizable; DerefMut reaches its payload, and the merge /
+    // can_enter markers pass `*state.as_mut_ptr()` so the generated
+    // `&mut *ptr` is `&mut AheuiState`.
+    #[cfg(feature = "jit")]
+    let mut state = AheuiStateGcGuard(bigint_gc::place_aheui_state(constructed));
+    #[cfg(not(feature = "jit"))]
+    let mut state = constructed;
     BAND_STATE.store(
-        &mut state as *mut AheuiState as usize,
+        {
+            #[cfg(feature = "jit")]
+            {
+                state.as_mut_ptr() as usize
+            }
+            #[cfg(not(feature = "jit"))]
+            {
+                &mut state as *mut AheuiState as usize
+            }
+        },
         std::sync::atomic::Ordering::Relaxed,
     );
     aheui_runtime::storage::BAND_ROOT_WALK_HOOK.store(
@@ -1998,23 +2278,21 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
     // Band pool 0 is `KIND_BAND` (`KIND_BAND + selected`).
     kind = if 0 < arms { KIND_BAND } else { KIND_STACK };
 
-    // Storage was moved into state — refresh self-referencing pointers.
+    // The Box payload is stationary; refresh self-referencing `pools`
+    // pointers and publish the native `Storage*` as `storage_ref`.
     state.storage.refresh_pools();
-    state.storage_ref = &mut state.storage as *mut Storage as usize;
-    state.refresh_selected_ref();
-    // Register the storage as the nursery collector's root set. `state` is a
+    state.bind_storage_ref();
+    // Register the storage as MiniMark's extra-root set. `state` is a
     // stationary local for the rest of the mainloop, so the pointer stays
-    // valid; compiled traces do not recycle individual nodes; dead nodes are
-    // reclaimed by `Nursery::collect` walking these roots.
+    // valid. `port.base.head` is walked as a Node root; dead nodes are
+    // reclaimed by MiniMark.
     // SAFETY: `state` stays at this address for the rest of the mainloop.
-    let _roots = unsafe { aheui_runtime::storage::GcRootsGuard::new(&mut state.storage) };
-    #[cfg(feature = "jit")]
-    register_aheui_copying_gc_jit_roots();
+    let _roots = unsafe { aheui_runtime::storage::GcRootsGuard::new(&mut *state.storage) };
     // Publish the storage for the output shims' diagnostic dump. It is taken
     // from the same stationary `state` as the roots above, so the pointer does
     // not change for the life of the run: it is published here, once, next to
     // the other publications of it, rather than before every merge point.
-    WALK_STORAGE_PTR.with(|c| c.set(&state.storage as *const Storage as usize));
+    WALK_STORAGE_PTR.with(|c| c.set((&*state.storage) as *const Storage as usize));
 
     // RPython `warmspot.py` `make_jitcodes() →
     // finish_setup(codewriter)` parity for state-field JIT: register the
@@ -2081,7 +2359,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         // transferred into `state` here (via the hook's `recover`) instead of
         // being replayed. Byte-identical to `jit_merge_point!()` until the walk
         // closes a loop.
-        jit_merge_point!(driver, program, pc; state);
+        jit_merge_point!(driver, program, pc; *state.payload());
         // rpaheui parity: `selected` is a RED (reds=['stacksize','storage',
         // 'selected']) — it is NEVER promoted (aheui.py promotes only
         // `program`@326 and `storage`@332). Storage ops dispatch on the live
@@ -2118,14 +2396,14 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 if !stackok {
                     pc = program.get_label(pc - 1);
                     stackok = program.get_req_size(pc) as i64 <= state.stacksize;
-                    can_enter_jit!(driver, pc, &mut state, program, || {}, pc, state.stacksize; pc, stackok, kind, bm, program);
+                    can_enter_jit!(driver, pc, state.payload(), program, || {}, pc, state.stacksize; pc, stackok, kind, bm, program);
                     continue;
                 }
             }
             OP_JMP => {
                 pc = program.get_label(pc - 1);
                 stackok = program.get_req_size(pc) as i64 <= state.stacksize;
-                can_enter_jit!(driver, pc, &mut state, program, || {}, pc, state.stacksize; pc, stackok, kind, bm, program);
+                can_enter_jit!(driver, pc, state.payload(), program, || {}, pc, state.stacksize; pc, stackok, kind, bm, program);
                 continue;
             }
             OP_BRZ => {
@@ -2148,7 +2426,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                     }
                     word
                 } else if kind == KIND_PORT {
-                    jit_win_store(lj::pop_base_known_nonempty(state.selected_ref))
+                    jit_win_store(jit_storage_pop(state.storage_ref, state.selected))
                 } else {
                     jit_win_store(lj::stack_pop(state.selected_ref))
                 };
@@ -2161,7 +2439,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 if pop_word == zero_word {
                     pc = program.get_label(pc - 1);
                     stackok = program.get_req_size(pc) as i64 <= state.stacksize;
-                    can_enter_jit!(driver, pc, &mut state, program, || {}, pc, state.stacksize; pc, stackok, kind, bm, program);
+                    can_enter_jit!(driver, pc, state.payload(), program, || {}, pc, state.stacksize; pc, stackok, kind, bm, program);
                     continue;
                 }
             }
@@ -2371,7 +2649,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                             state.vals[top_slot] = jit_win_store(lj::stack_pop(state.selected_ref));
                         }
                     } else if kind == KIND_PORT {
-                        let _popped = lj::pop_base_known_nonempty(state.selected_ref);
+                        let _popped = jit_storage_pop(state.storage_ref, state.selected);
                     } else {
                         let _popped = lj::stack_pop(state.selected_ref);
                     }
@@ -2388,16 +2666,9 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                 if kind == KIND_QUEUE {
                     lj::queue_push(state.selected_ref, v);
                 } else if kind == KIND_PORT {
-                    // linkedlist.py `Port.push` also records
-                    // `last_push`, and linkedlist.py `Port.dup`
-                    // pushes that instead of the head value. `selected_ref`
-                    // is typed `Stack`, so the inline push/dup below write
-                    // head/size only and a `push; pop; dup` on the port
-                    // duplicates the wrong value. The port takes the
-                    // polymorphic residual, matching aheui.py
-                    // `selected.METHOD()`. Only push and dup diverge —
-                    // `pop`, `swap`, `_get_2_values` and `_put_value` are
-                    // the shared `LinkedList` implementations.
+                    // linkedlist.py `Port.push` records `last_push`. The
+                    // matching pop is `jit_storage_pop` so both residual
+                    // CALLs invalidate `selected_ref.head` / `size`.
                     jit_storage_push(state.storage_ref, state.selected, v);
                 } else if kind >= KIND_BAND {
                     let sp = state.stacksize as usize;
@@ -2532,7 +2803,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         }
                         word
                     } else if kind == KIND_PORT {
-                        jit_win_store(lj::pop_base_known_nonempty(state.selected_ref))
+                        jit_win_store(jit_storage_pop(state.storage_ref, state.selected))
                     } else {
                         jit_win_store(lj::stack_pop(state.selected_ref))
                     };
@@ -2638,7 +2909,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         }
                         jit_write_number(word);
                     } else if kind == KIND_PORT {
-                        let r = lj::pop_base_known_nonempty(state.selected_ref);
+                        let r = jit_storage_pop(state.storage_ref, state.selected);
                         aheui_io::output_write_number(&r);
                     } else {
                         let r = lj::stack_pop(state.selected_ref);
@@ -2662,7 +2933,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         }
                         jit_write_utf8(word);
                     } else if kind == KIND_PORT {
-                        let r = lj::pop_base_known_nonempty(state.selected_ref);
+                        let r = jit_storage_pop(state.storage_ref, state.selected);
                         aheui_io::output_write_utf8(&r);
                     } else {
                         let r = lj::stack_pop(state.selected_ref);
@@ -2773,5 +3044,33 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         state.selected_dispatch_mut().pop()
     } else {
         val_from_i32(0)
+    }
+}
+
+#[cfg(test)]
+mod node_collector_tests {
+    use super::*;
+    use aheui_runtime::storage::{GcRootsGuard, Storage};
+    use aheui_runtime::value::{val_from_i32, val_to_i64};
+
+    #[test]
+    fn port_dup_uses_minimark_nodes() {
+        init_gc_subsystem();
+        let mut storage = Storage::new();
+        let _roots = unsafe { GcRootsGuard::new(&mut storage) };
+        {
+            let p = storage.port_mut();
+            p.push(val_from_i32(5));
+            p.push(val_from_i32(10));
+            p.dup();
+        }
+        let head = storage.port.base.head;
+        assert!(!head.is_null());
+        let header_tid = unsafe { (*majit_gc::header::header_of(head as usize)).type_id() };
+        assert_eq!(header_tid, bigint_gc::node_type_id());
+        let p = storage.port_mut();
+        assert_eq!(val_to_i64(&p.pop()), 10);
+        assert_eq!(val_to_i64(&p.pop()), 10);
+        assert_eq!(val_to_i64(&p.pop()), 5);
     }
 }
