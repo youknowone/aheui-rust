@@ -31,7 +31,7 @@ CENSUS_THRESHOLD = "50"
 # `[dynasm] guard[N]: Opcode ...`    a guard.
 EMIT_RE = re.compile(r"^\[dynasm\] (?:emit|discard|guard)\[\d+\]: ([A-Za-z_0-9]+)")
 # Opens each compiled trace, so it is how the traces are counted apart.
-ASSEMBLE_RE = re.compile(r"^\[dynasm\] _assemble: \d+ ops → \d+ ra_ops")
+ASSEMBLE_RE = re.compile(r"^\[dynasm\] _assemble: \d+ ops")
 
 # Exact-match fields: a move in either direction fails. Everything else that is
 # gated may fall freely and fails only on a rise.
