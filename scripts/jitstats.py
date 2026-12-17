@@ -66,8 +66,8 @@ TIMEOUT_EXIT = -1000
 SWEEP_TIMEOUT_S = 60.0
 
 # `pyre/check.py`'s `*_jitstress` axis: the same programs under a threshold
-# low enough that the merge-point machinery is actually reached. At the
-# production threshold only 3 of the 62 pinned programs compile anything and
+# low enough that the merge-point machinery is actually reached. At
+# threshold 1039 only 3 of the 62 pinned programs compile anything and
 # none of them exercises `compile_trace`'s JUMP into an existing procedure
 # token, so that path is uncovered by a green production gate. Measured over
 # the corpus: 1039 -> 3 programs engaged, 200 -> 7, 50 -> 10, and 50 is also

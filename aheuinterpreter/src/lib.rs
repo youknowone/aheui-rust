@@ -91,13 +91,24 @@ fn band_array(value: i64, len: usize) -> BandArray {
     }
 }
 
-/// JIT threshold, with a MAJIT_THRESHOLD startup override.
+/// The driver's `threshold` parameter defaults to 1039 upstream; aheui sets 500
+/// because a warming loop runs on an interpreter step roughly 50x slower than
+/// its compiled trace. Measured (retired instructions): logo -5.5%, aheui.aheui
+/// running 99bottles -0.4%, aheui.aheui running quine.puzzlet.40col -3.6%;
+/// across the pinned snippets the terminating programs total -0.4%, and short
+/// programs that now compile before they finish pay that compile (quine.puzzlet
+/// +26M instructions). Lower values were measured too and make
+/// aheui.aheui+99bottles slower (200: +15%).
+#[cfg(feature = "jit")]
+const DEFAULT_JIT_THRESHOLD: u32 = 500;
+
+/// Returns `DEFAULT_JIT_THRESHOLD` unless `MAJIT_THRESHOLD` overrides it.
 #[cfg(feature = "jit")]
 pub fn jit_threshold() -> u32 {
     std::env::var("MAJIT_THRESHOLD")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(majit_metainterp::jit::PARAMETERS.threshold)
+        .unwrap_or(DEFAULT_JIT_THRESHOLD)
 }
 
 /// Optional startup override for the driver's trace_limit parameter.

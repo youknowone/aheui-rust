@@ -83,8 +83,12 @@ Linux aarch64, opt3/fat LTO, GC poison을 켠 교대 실행 30회씩의 중앙�
 
 ### threshold 선택
 
-majit `cbe5dd88716`의 기본값 1039를 사용하며 Aheui 전용 기본값은 두지
-않습니다. 1039·500·200·100·50에서 고정 corpus 전체(62개)의 JIT/미컴파일
+Aheui의 기본값은 `DEFAULT_JIT_THRESHOLD`(500)이며 `MAJIT_THRESHOLD`로
+덮어씁니다. majit 드라이버의 `threshold` 기본값은 1039입니다.
+
+아래 표는 기본값이 1039이던 때의 이전 측정입니다. majit `cbe5dd88716`에서
+Linux aarch64의 벽시계 시간을 측정했고, 그때의 결론은 기본값을 낮추지 않는
+것이었습니다. 1039·500·200·100·50에서 고정 corpus 전체(62개)의 JIT/미컴파일
 출력이 일치했습니다. 아래는 같은 release 바이너리로 시작 순서를 교대하며
 각 조합을 20회 측정한 중앙값(ms)입니다. Linux aarch64, opt3/fat LTO이며,
 시간 측정에서는 GC poison과 진단 로그를 껐습니다.
@@ -99,12 +103,27 @@ majit `cbe5dd88716`의 기본값 1039를 사용하며 Aheui 전용 기본값은 
 | standard/loop | 10.2 | 10.1 | 10.0 | 10.2 | 9.9 |
 
 낮은 threshold는 logo의 예열을 줄이지만, 짧은 프로그램에서는 컴파일 비용을
-회수하지 못합니다. 이 corpus에서는 기본값을 낮출 근거가 없습니다.
-장시간 self-interpreter 작업의 최적값까지 이 측정으로 일반화하지는 않습니다.
+회수하지 못합니다. 이 corpus에서는 기본값을 낮출 근거가 없었습니다.
+
+현재 측정은 majit `aa6fd3e237b`에 unroll을 켠 설정입니다. macOS arm64에서
+퇴직 명령을 5회 측정해 최솟값을 골랐고, 단위는 백만 명령입니다.
+
+| 프로그램 | 1039 | 700 | 500 | 300 | 200 |
+|---|---:|---:|---:|---:|---:|
+| logo | 2387 | 2306 | 2256 | 2208 | 2185 |
+| aheui.aheui + 99bottles | 2892 | 2864 | 2879 | 2913 | 3325 |
+| aheui.aheui + quine.puzzlet.40col | 6753 | 6508 | 6508 | 6496 | 6752 |
+
+500은 세 장시간 프로그램 모두 1039보다 퇴직 명령이 늘지 않은 유일한
+측정값입니다. 고정된 62개 프로그램 가운데 종료하는 프로그램의 합은
+10165M에서 10127M으로 0.4% 줄었습니다. pi.jinseo, 99bottles, 99dan,
+standard/loop의 명령 수는 그대로이고, 비용은 끝나기 전에 컴파일되는
+quine.puzzlet(72M -> 98M)과 quine.puzzlet.40col(86M -> 123M)에 있습니다.
+기본값은 장시간 프로그램을 우선합니다.
 
 ### 초기 threshold 측정
 
-실사용 back-edge threshold 1039에서는 고정된 62개 프로그램 가운데 **3개**가
+back-edge threshold 1039에서는 고정된 62개 프로그램 가운데 **3개**가
 threshold에 도달합니다(submodule `4961b05`, majit `2674bdcb06b`, aheui
 `13e4eb9`).
 
@@ -128,7 +147,7 @@ threshold에 도달합니다(submodule `4961b05`, majit `2674bdcb06b`, aheui
 `pyre/check.py`의 `*_jitstress` 행과 같은 방식으로, 동일한 프로그램을 더 낮은
 threshold에서 실행하고 JIT와 미컴파일 실행의 출력을 바이트 단위로 비교합니다.
 
-고정 corpus에서 실사용 값 `1039`는 3개 프로그램에서 JIT를 가동했고,
+고정 corpus에서 `1039`는 3개 프로그램에서 JIT를 가동했고,
 `pi/pi.jinseo`가 `compile_trace`의 기존 procedure token으로 향하는 JUMP를
 밟은 횟수는 0이었습니다. `200`에서는 7개와 5회, `50`에서는 10개와 8회였습니다.
 `10`은 이 JUMP 경로가 7회로 오히려 줄었습니다. `50` 검사에서는 중단과 출력
