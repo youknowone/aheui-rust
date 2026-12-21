@@ -39,16 +39,16 @@ pub use ahsembler::consts::floor_correction_mask;
 #[cfg_attr(feature = "jit", majit_macros::dont_look_inside_cannot_raise)]
 #[cfg_attr(feature = "jit", majit_macros::oopspec("int.py_div(x, y)"))]
 #[inline(always)]
-pub fn floor_div_i64(a: i64, b: i64) -> i64 {
-    ahsembler::consts::floor_div_i64(a, b)
+pub fn floor_div_i64(x: i64, y: i64) -> i64 {
+    ahsembler::consts::floor_div_i64(x, y)
 }
 
 /// Machine-word floor remainder, same preconditions as [`floor_div_i64`].
 #[cfg_attr(feature = "jit", majit_macros::dont_look_inside_cannot_raise)]
 #[cfg_attr(feature = "jit", majit_macros::oopspec("int.py_mod(x, y)"))]
 #[inline(always)]
-pub fn floor_mod_i64(a: i64, b: i64) -> i64 {
-    ahsembler::consts::floor_mod_i64(a, b)
+pub fn floor_mod_i64(x: i64, y: i64) -> i64 {
+    ahsembler::consts::floor_mod_i64(x, y)
 }
 
 #[cfg(test)]
