@@ -1,7 +1,5 @@
 //! LLBC helpers consumed by the macro-generated interpreter portal.
 pub const HELPERS: &[&[&str]] = &[
-    &["storage", "linkedlist", "pop_base_known_nonempty"],
-    &["storage", "linkedlist", "swap_base_known_two"],
     &["band", "band_add"],
     &["band", "band_sub"],
     &["band", "band_mul"],

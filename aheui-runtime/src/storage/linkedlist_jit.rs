@@ -14,7 +14,7 @@
 //! ref register bank and uses explicit `ref(Stack)` metadata on inline helpers
 //! to lower field access without changing the concrete Rust ABI.
 
-use super::linkedlist::{LinkedList, ListBase, Stack};
+use super::linkedlist::{LinkedList, Stack};
 use crate::value::*;
 
 // Stack helpers. Inlined array: `buf[size]`, allocated on first push.
@@ -115,13 +115,6 @@ pub fn stack_swap(stack: usize) {
     let b = stack.buf[size - 2u32];
     stack.buf[size - 1u32] = b;
     stack.buf[size - 2u32] = a;
-}
-
-// Concrete ABI shim for the graph-pipeline
-// `linkedlist::pop_base_known_nonempty` jitcode.
-#[inline(always)]
-pub fn pop_base_known_nonempty(list: usize) -> Val {
-    unsafe { super::linkedlist::pop_base_known_nonempty(&mut *(list as *mut ListBase)) }
 }
 
 #[cfg(feature = "bigint-backend")]
@@ -384,13 +377,6 @@ pub fn stack_dup(stack: usize) {
     let top_val = stack.buf[size - 1u32];
     stack.buf[size] = top_val;
     stack.size = size + 1u32;
-}
-
-// Concrete ABI shim for the graph-pipeline `linkedlist::swap_base_known_two`
-// jitcode.
-#[inline(always)]
-pub fn swap_base_known_two(list: usize) {
-    unsafe { super::linkedlist::swap_base_known_two(&mut *(list as *mut ListBase)) }
 }
 
 #[cfg(feature = "bigint-backend")]

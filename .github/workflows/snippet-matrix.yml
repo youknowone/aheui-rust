@@ -71,7 +71,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: youknowone/pyre
-          ref: 88756ad981847dff3d856b4d5b56c770e836f8f1
+          ref: 30fe2d726df9904b472fe9b721647b7aeef2c88d
           path: pyre
 
       - name: Check out this aheui revision

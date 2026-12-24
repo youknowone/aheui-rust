@@ -1582,10 +1582,10 @@ fn __majit_pipeline_liveness_prebuild(assembler: &mut majit_metainterp::Assemble
 //
 // OP_MOV names its target with a per-opcode operand (aheui.py
 // `storage[val].push(r)`). `Port::push` / `Port::dup` write `last_push`.
-// KIND_PORT pop is residual too: OP_PUSH is an opaque CALL, and an inlined
-// `pop_base_known_nonempty` GETFIELD of `ListBase.head` is a different
-// FieldDescr identity (`queue_swap_after_head_write`), so both CALLs share
-// `residual_writes` on `selected_ref.head` / `size`.
+// KIND_PORT pop and swap are residual too: `ListBase` is a native struct, and
+// `jtransform.py rewrite_op_getfield` has no `getfield_raw_r` for the
+// `*mut Node` in `head`. No trace reads a port's chain, so `Node` needs no
+// descr.
 extern "C" fn jit_storage_push(pool_ptr: usize, target: usize, value: Val) {
     let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
     storage.dispatch_mut(target).push(value);
@@ -1593,6 +1593,10 @@ extern "C" fn jit_storage_push(pool_ptr: usize, target: usize, value: Val) {
 extern "C" fn jit_storage_pop(pool_ptr: usize, target: usize) -> Val {
     let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
     storage.dispatch_mut(target).pop()
+}
+extern "C" fn jit_storage_swap(pool_ptr: usize, target: usize) {
+    let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
+    storage.dispatch_mut(target).swap();
 }
 extern "C" fn jit_storage_dup(pool_ptr: usize, target: usize) {
     let storage = unsafe { &mut *(pool_ptr as *mut Storage) };
@@ -1924,9 +1928,6 @@ unsafe fn walk_aheui_const_ptr_holders(
         lj::queue_mod => inline_void,
         lj::queue_dup => inline_void,
         lj::queue_cmp => inline_void,
-        // Named by neither family: their parameter is the base the three
-        // storages embed, so one registration covers every selection.
-        lj::pop_base_known_nonempty => inline_pipeline_int,
         // Band arithmetic. Value-returning, so they reach the trace through
         // the graph pipeline rather than as macro-inlined bodies, and they
         // take the packed word both ways so a band access needs no conversion.
@@ -1942,7 +1943,6 @@ unsafe fn walk_aheui_const_ptr_holders(
         bd::band_div_raw => inline_pipeline_int,
         bd::band_mod_raw => inline_pipeline_int,
         bd::band_cmp_raw => inline_pipeline_int,
-        lj::swap_base_known_two => inline_pipeline_void,
         lj::stack_add_raw => inline_void,
         lj::stack_sub_raw => inline_void,
         lj::stack_mul_raw => inline_void,
@@ -1959,6 +1959,7 @@ unsafe fn walk_aheui_const_ptr_holders(
         lj::queue_cmp_raw => inline_void,
         jit_storage_push => residual_void,
         jit_storage_pop => residual_int,
+        jit_storage_swap => residual_void,
         jit_storage_dup => residual_void,
         jit_storage_add => residual_void,
         jit_storage_sub => residual_void,
@@ -1993,9 +1994,10 @@ unsafe fn walk_aheui_const_ptr_holders(
     //
     // A helper whose stores reach the trace needs no entry: the in-trace
     // `setfield_gc` invalidates the matching heapcache entry itself, which
-    // covers the macro-inlined Stack helpers, the graph-pipeline pop/swap
-    // jitcodes, and the pops the arithmetic arms inline as head/next/size
-    // stores. The rest lower to opaque residual calls, which carry an empty
+    // covers the macro-inlined Stack helpers and the pops the arithmetic arms
+    // inline as head/next/size stores. `jit_storage_swap` exchanges two
+    // `Node.value` words and leaves `head` and `size` alone, so it needs none
+    // either. The rest lower to opaque residual calls, which carry an empty
     // write-set by default: a size-only declaration can leave a stale head
     // cached after a residual pop, and a head-only declaration a stale size,
     // so both fields are declared. The lists are conservative supersets —
@@ -2692,7 +2694,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
                         state.vals[top_slot] = state.vals[second_slot];
                         state.vals[second_slot] = top;
                     } else if kind == KIND_PORT {
-                        lj::swap_base_known_two(state.selected_ref);
+                        jit_storage_swap(state.storage_ref, state.selected);
                     } else {
                         lj::stack_swap(state.selected_ref);
                     }

@@ -123,12 +123,24 @@ fn a_queue_swap_reads_the_head_its_own_trace_wrote() {
         "the sentinel Node did not escape the OP_SEL drain"
     );
     common::assert_compiled("Port OP_SEL intern of selected_ref");
+
+    // Each trip swaps the marker under the filler and pops the filler, so only
+    // a loop whose every swap took effect halts with the marker.
+    let program = port_swap_drain();
+    aheui_jit::init_gc_subsystem();
+    let interp = aheui_runtime::value::val_to_i64(&aheuinterpreter::interp::mainloop(&program));
+    let jit = common::run(&program);
+    assert_eq!(jit, interp, "compiled Port swap disagrees with `--jit=off`");
+    assert_eq!(jit, PORT_MARKER as i64, "a Port swap was lost");
+    common::assert_compiled("the Port swap arm's lowering");
 }
 
 /// Sentinel that stays on the Port across every compiled iteration so a
 /// Node escapes the loop body (`linkedlist.py` `Port` still chains Nodes).
 const PORT_SENTINEL: i32 = 7;
 const PORT_FILLER: i32 = 2;
+/// Top of the Port in [`port_swap_drain`], distinct from every other value.
+const PORT_MARKER: i32 = 9;
 
 /// `SEL Port; PUSH sentinel; PUSH×N filler; loop { BRPOP2; POP; PUSH 1; POP }`.
 /// Each trip nets one filler off; the sentinel Node stays at the bottom.
@@ -141,6 +153,28 @@ fn port_push_pop_drain() -> Program {
         .emit(OP_BRPOP2, LABEL_END)
         .emit(OP_POP, NONE)
         .emit(OP_PUSH, 1)
+        .emit(OP_POP, NONE)
+        .emit(OP_JMP, LABEL_LOOP)
+        .label(LABEL_END)
+        .emit(OP_HALT, NONE);
+    asm.build()
+}
+
+/// `SEL Port; PUSH sentinel; PUSH×N filler; PUSH marker;
+/// loop { BRPOP2; SWAP; POP; DUP; SWAP; POP }`. The second swap follows a
+/// residual write of `head`.
+fn port_swap_drain() -> Program {
+    let mut asm = Asm::new();
+    asm.emit(OP_SEL, VAL_PORT as i32)
+        .emit(OP_PUSH, PORT_SENTINEL)
+        .emit_n(ITERATIONS, OP_PUSH, |_| PORT_FILLER)
+        .emit(OP_PUSH, PORT_MARKER)
+        .label(LABEL_LOOP)
+        .emit(OP_BRPOP2, LABEL_END)
+        .emit(OP_SWAP, NONE)
+        .emit(OP_POP, NONE)
+        .emit(OP_DUP, NONE)
+        .emit(OP_SWAP, NONE)
         .emit(OP_POP, NONE)
         .emit(OP_JMP, LABEL_LOOP)
         .label(LABEL_END)

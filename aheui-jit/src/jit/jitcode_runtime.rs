@@ -219,7 +219,6 @@ mod tests {
     fn band_helpers_end_in_a_typed_return() {
         use majit_metainterp::jitcode::JitCodeRuntimeExt as _;
         for name in [
-            "pop_base_known_nonempty",
             "band_add",
             "band_sub",
             "band_mul",
@@ -278,21 +277,12 @@ mod tests {
     }
 
     #[test]
-    fn descr_pool_resolves_jitcode_entries_to_loaded_callees() {
+    fn descr_pool_matches_the_pipeline_descrs() {
         let table = pipeline_table();
         assert_eq!(
             table.descrs().len(),
             load_pipeline_descrs().len(),
             "pool entry count must match pipeline.descrs",
-        );
-        let jitcode_slots = table
-            .descrs()
-            .iter()
-            .filter_map(majit_metainterp::RuntimeBhDescr::as_jitcode)
-            .count();
-        assert!(
-            jitcode_slots > 0,
-            "the shared descr pool must carry the inter-jitcode BC_INLINE_CALL links",
         );
         for slot in table.descrs() {
             if let Some(callee) = slot.as_jitcode() {
@@ -301,57 +291,6 @@ mod tests {
                     "resolved sub-jitcode must carry a name",
                 );
             }
-        }
-    }
-
-    /// A `j` slot and the name lookup must reach the same object, not two
-    /// shells of one body — inline callers must reach the same JitCode as
-    /// the table's lookup.
-    #[test]
-    fn a_named_lookup_and_a_pool_slot_reach_one_object() {
-        let table = pipeline_table();
-        let by_name = table
-            .by_name("swap_nodes_known_two")
-            .expect("the pipeline emits `swap_nodes_known_two`");
-        let from_pool = table
-            .descrs()
-            .iter()
-            .filter_map(majit_metainterp::RuntimeBhDescr::as_jitcode)
-            .find(|callee| callee.name() == "swap_nodes_known_two")
-            .expect("`swap_nodes_known_two` is inline-called, so a `j` slot names it");
-        assert!(
-            Arc::ptr_eq(by_name, from_pool),
-            "name lookup and inline-call pool must share one JitCode object",
-        );
-    }
-
-    /// The chain the dispatch traces into is deeper than one hop, so a callee
-    /// reached through the pool must resolve its own operands.
-    #[test]
-    fn a_callee_reached_through_the_pool_resolves_its_own_inline_calls() {
-        let table = pipeline_table();
-        let swap_base = pipeline_jitcode_by_name("swap_base_known_two")
-            .expect("the pipeline emits `swap_base_known_two`");
-        let swap_nodes = table
-            .by_name("swap_nodes_known_two")
-            .expect("the pipeline emits `swap_nodes_known_two` under `swap_base_known_two`");
-        for (index, _) in table.descrs().iter().enumerate() {
-            // Both must answer the same pool, at every index — that is what
-            // resolving through the global fallback rather than a per-shell
-            // copy buys, and it is what a second hop needs.
-            assert!(
-                std::ptr::eq(
-                    swap_base
-                        .descr_at(index)
-                        .expect("global pool covers every index"),
-                    swap_nodes
-                        .descr_at(index)
-                        .expect("global pool covers every index"),
-                ),
-                "descr {index} must resolve to one entry for every jitcode; a \
-                 per-shell pool makes the depth a lookup happened at decide \
-                 whether it resolves at all",
-            );
         }
     }
 }

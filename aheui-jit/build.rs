@@ -128,16 +128,6 @@ fn main() {
                         })
                         .collect(),
                     call_effects: build_call_effect_overrides(),
-                    struct_storage: vec![
-                        majit_translate::StructStorageDescriptor::raw(
-                            "storage::linkedlist::ListBase",
-                        ),
-                        majit_translate::StructStorageDescriptor {
-                            owner: "storage::linkedlist::Node".into(),
-                            is_gc_managed: true,
-                            headerless: false,
-                        },
-                    ],
                     ..Default::default()
                 },
                 register_trait_families: Vec::new(),

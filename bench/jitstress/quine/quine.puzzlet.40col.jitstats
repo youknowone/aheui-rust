@@ -1,8 +1,8 @@
-bridges_compiled=6
+bridges_compiled=7
 exit=0
-guard_failures=232
+guard_failures=241
 internal_compile_panics=0
 loops_aborted=0
-loops_compiled=8
+loops_compiled=7
 out_ok=+nl
 out_sha=20e5c9ca5a5e
