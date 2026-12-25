@@ -2980,10 +2980,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
     // The driver dies with this frame and the caller `process::exit`s on the
     // returned value, so hand the counters over before either happens.
     #[cfg(feature = "jit")]
-    publish_jit_stats(
-        driver.get_stats(),
-        driver.meta_interp().staticdata.profiler.snapshot(),
-    );
+    publish_jit_stats(driver.get_stats(), driver.profiler().snapshot());
 
     // A banded pool's top word lives in `vals`; every other pool keeps its
     // whole count in the chain, which `selected_dispatch` pops.

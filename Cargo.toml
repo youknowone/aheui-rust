@@ -25,18 +25,18 @@ members = ["ahsembler", "aheui-runtime", "aheuinterpreter", "aheui-jit", "compah
 #     majit-ir = { path = "../pyre/majit/majit-ir" }
 #     # ... one line per crate used below
 [workspace.dependencies]
-majit-backend-wasm-host = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d" }
-majit-ir = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d" }
-majit-macros = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d" }
-majit-metainterp = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d" }
-majit-rlib = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d" }
-majit-gc = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d" }
-majit-jitcode = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d" }
-majit-translate = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d" }
-majit-backend = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d" }
-majit-backend-cranelift = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d" }
-majit-backend-dynasm = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d" }
-majit-backend-wasm = { git = "https://github.com/youknowone/pyre", rev = "30fe2d726df9904b472fe9b721647b7aeef2c88d", default-features = false }
+majit-backend-wasm-host = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
+majit-ir = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
+majit-macros = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
+majit-metainterp = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
+majit-rlib = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
+majit-gc = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
+majit-jitcode = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
+majit-translate = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
+majit-backend = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
+majit-backend-cranelift = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
+majit-backend-dynasm = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
+majit-backend-wasm = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119", default-features = false }
 
 [features]
 default = ["jit", "dynasm", "malachite-bigint"]
