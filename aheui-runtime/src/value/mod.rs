@@ -2,8 +2,8 @@
 //!
 //! Directory layout mirrors `rpaheui/aheui/int/`:
 //!   * [`smallint`] — `smallint.py`. Active when no bigint feature is set.
-//!   * [`bigint`] — `bigint.py`. Active with `num-bigint`,
-//!     `malachite-bigint`, or `runtime-rbigint`.
+//!   * [`bigint`] — `bigint.py`. Active with `num-bigint` or
+//!     `malachite-bigint`.
 //!
 //! rpaheui picks the backend at import time (`from aheui.int import bigint`
 //! when targeting RPython). We pick the backend at compile time via Cargo

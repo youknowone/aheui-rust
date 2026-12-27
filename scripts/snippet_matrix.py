@@ -27,7 +27,6 @@ COMPA_BACKENDS = ("compaheuiler/rust", "compaheuiler/c", "compaheuiler/cranelift
 INTERP_FEATURES = {
     "aheuinterpreter/malachite": "malachite-bigint",
     "aheuinterpreter/num-bigint": "num-bigint",
-    "aheuinterpreter/rbigint": "runtime-rbigint",
 }
 BACKENDS = COMPA_BACKENDS + tuple(INTERP_FEATURES)
 
@@ -321,13 +320,12 @@ def make_report(
         "compaheuiler/cranelift": "compaheuiler Cranelift",
         "aheuinterpreter/malachite": "aheuinterpreter malachite",
         "aheuinterpreter/num-bigint": "aheuinterpreter num-bigint",
-        "aheuinterpreter/rbigint": "aheuinterpreter rbigint",
     }
     lines = [
         "<!-- aheui-snippet-matrix -->",
         "## 전체 snippet backend 검사",
         "",
-        f"고정 corpus의 {len(snippets)}개 프로그램을 여섯 backend에서 각각 한 번 준비하고, "
+        f"고정 corpus의 {len(snippets)}개 프로그램을 다섯 backend에서 각각 한 번 준비하고, "
         f"같은 실행을 정확성 검사와 속도 측정에 함께 사용했습니다. 시간은 {repeats}회 중앙값입니다.",
         "",
         "| backend | 정확성 | snippet 중앙값의 합계 |",
@@ -348,8 +346,8 @@ def make_report(
             "<details>",
             "<summary>snippet별 실행 시간</summary>",
             "",
-            "| snippet | Rust | C | Cranelift | malachite | num-bigint | rbigint |",
-            "|---|---:|---:|---:|---:|---:|---:|",
+            "| snippet | Rust | C | Cranelift | malachite | num-bigint |",
+            "|---|---:|---:|---:|---:|---:|",
         ]
     )
     for snippet in snippets:

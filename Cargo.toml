@@ -29,7 +29,6 @@ majit-backend-wasm-host = { git = "https://github.com/youknowone/pyre", rev = "3
 majit-ir = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
 majit-macros = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
 majit-metainterp = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
-majit-rlib = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
 majit-gc = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
 majit-jitcode = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
 majit-translate = { git = "https://github.com/youknowone/pyre", rev = "3332a48ea194db5e49ad8195713898c9c89c4119" }
@@ -55,8 +54,6 @@ wasm-web = ["aheui-jit?/wasm-web"]
 wasm-host = ["aheui-jit?/wasm-host"]
 num-bigint = ["aheuinterpreter?/num-bigint", "aheui-jit?/num-bigint", "compaheuiler/num-bigint"]
 malachite-bigint = ["aheuinterpreter?/malachite-bigint", "aheui-jit?/malachite-bigint", "compaheuiler/malachite-bigint"]
-# compaheuiler is deliberately absent because its bigint features select AOT-generated arithmetic, not the interpreter runtime.
-runtime-rbigint = ["aheuinterpreter?/runtime-rbigint", "aheui-jit?/runtime-rbigint"]
 
 [dependencies]
 aheuinterpreter = { path = "aheuinterpreter", optional = true, default-features = false }

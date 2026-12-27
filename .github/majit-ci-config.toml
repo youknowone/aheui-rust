@@ -4,7 +4,6 @@ majit-backend-wasm = { path = "../majit/majit-backend-wasm" }
 majit-ir = { path = "../majit/majit-ir" }
 majit-macros = { path = "../majit/majit-macros" }
 majit-metainterp = { path = "../majit/majit-metainterp" }
-majit-rlib = { path = "../majit/majit-rlib" }
 majit-gc = { path = "../majit/majit-gc" }
 majit-jitcode = { path = "../majit/majit-jitcode" }
 majit-translate = { path = "../majit/majit-translate" }

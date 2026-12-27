@@ -5,11 +5,10 @@ edition = "2024"
 
 [features]
 default = ["malachite-bigint", "dynasm"]
-# Set by the three backend features; means a big-integer backend is selected. Nothing enables it directly.
+# Set by the backend features; means a big-integer backend is selected. Nothing enables it directly.
 bigint-backend = []
 num-bigint = ["aheui-runtime/num-bigint", "aheuinterpreter/num-bigint", "bigint-backend"]
 malachite-bigint = ["aheui-runtime/malachite-bigint", "aheuinterpreter/malachite-bigint", "bigint-backend"]
-runtime-rbigint = ["aheui-runtime/runtime-rbigint", "aheuinterpreter/runtime-rbigint", "bigint-backend"]
 cranelift = ["aheuinterpreter/cranelift"]
 dynasm = ["aheuinterpreter/dynasm"]
 # Host binding for the wasm backend. On wasm32 majit-metainterp already
