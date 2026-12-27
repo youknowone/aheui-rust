@@ -107,14 +107,8 @@ pub trait LinkedList {
     fn head(&self) -> *mut Node {
         self.base().head
     }
-    fn set_head(&mut self, h: *mut Node) {
-        self.base_mut().head = h;
-    }
     fn size(&self) -> usize {
         self.base().size as usize
-    }
-    fn set_size(&mut self, s: usize) {
-        self.base_mut().size = s as u32;
     }
 
     // Subclass-supplied (Python: overridden in Stack/Queue/Port).

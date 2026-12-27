@@ -12,11 +12,6 @@ use crate::aheui::{STORAGE_COUNT, VAL_PORT, VAL_QUEUE};
 use crate::value::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn val_bits(value: Val) -> u64 {
-    // `Val` is one machine word in both backends.
-    unsafe { std::mem::transmute_copy(&value) }
-}
-
 /// Interpreter hook that allocates a `Node` on MiniMark.
 ///
 /// rpaheui's `linkedlist.py` `Node` is a framework-GC object. Every
@@ -129,8 +124,7 @@ pub fn walk_bigint_root_values(visit: &mut dyn FnMut(&mut Val)) {
     fn walk_node_chain(mut node: *mut linkedlist::Node, visit: &mut dyn FnMut(&mut Val)) {
         // Deliberately walk to NULL to over-approximate liveness: bounding by
         // `size` would drop the last live node when a pop decrements `size`
-        // before committing its `head` store. `chain_digest` bounds instead
-        // because it reports an observable rather than deciding liveness.
+        // before committing its `head` store.
         while !node.is_null() {
             unsafe {
                 visit(&mut (*node).value);
@@ -352,70 +346,6 @@ impl Storage {
         None
     }
 
-    /// Order-sensitive digest of every storage's contents: the index, the
-    /// recorded size, and each node's raw `value` word, in chain order.
-    ///
-    /// Node addresses may change on a MiniMark minor collection but the values
-    /// they carry must not, so bracketing a collection with this digest asks
-    /// whether the collector is observably the identity on storage. A bigint
-    /// `Val` is a MiniMark heap pointer; hashing the raw word stays stable for
-    /// those too.
-    pub fn chain_digest(&self) -> [u64; STORAGE_COUNT] {
-        std::array::from_fn(|i| {
-            let list = self.dispatch(i);
-            let mut hash = 0xcbf2_9ce4_8422_2325u64;
-            let mut mix = |word: u64| {
-                hash ^= word;
-                hash = hash.wrapping_mul(0x1000_0000_01b3);
-            };
-            mix(list.size() as u64);
-            if i == VAL_QUEUE {
-                for value in self.queue.iter_values() {
-                    mix(val_bits(value));
-                }
-            } else if i != VAL_PORT {
-                for value in self.stacks[i].iter_values() {
-                    mix(val_bits(value));
-                }
-            } else {
-                let mut node = list.head();
-                // Digest only the live prefix. Nodes past `size` are stale tail
-                // left over from a pop whose `head` store the JIT has not yet
-                // committed; the collector is free to reuse them, so including
-                // them would report a change that is not observable.
-                let mut budget = list.size();
-                while !node.is_null() && budget > 0 {
-                    mix(unsafe { *(node as *const u64) });
-                    node = unsafe { (*node).next };
-                    budget -= 1;
-                }
-            }
-            hash
-        })
-    }
-
-    /// The live prefix of one storage's values, in chain order — the same
-    /// range [`Self::chain_digest`] hashes, so a digest mismatch can be
-    /// resolved to the exact index that changed.
-    pub fn chain_values(&self, idx: usize) -> Vec<u64> {
-        if idx == VAL_QUEUE {
-            return self.queue.iter_values().map(val_bits).collect();
-        }
-        if idx != VAL_PORT {
-            return self.stacks[idx].iter_values().map(val_bits).collect();
-        }
-        let list = self.dispatch(idx);
-        let mut budget = list.size();
-        let mut node = list.head();
-        let mut out = Vec::with_capacity(budget);
-        while !node.is_null() && budget > 0 {
-            out.push(unsafe { *(node as *const u64) });
-            node = unsafe { (*node).next };
-            budget -= 1;
-        }
-        out
-    }
-
     // @jit.elidable
     // def __getitem__(self, idx):
     //     return self.pools[idx]
@@ -475,42 +405,6 @@ impl Storage {
     /// Length of the storage at `idx` — `len(storage[idx])` in Python.
     pub fn len_at(&self, idx: usize) -> usize {
         self.dispatch(idx).__len__()
-    }
-
-    /// Restore linked-list heads from JIT guard failure values. Rust-only
-    /// — the JIT materializes virtualized `Node` chains back into the
-    /// real storage on bridge entry.
-    pub fn restore_heads(&mut self, storage_layout: &[(usize, usize)], heads: &[i64]) {
-        for (i, &(sidx, _)) in storage_layout.iter().enumerate() {
-            if let Some(&head_raw) = heads.get(i) {
-                let list = unsafe { &mut *self.pools[sidx] };
-                list.head = head_raw as *mut linkedlist::Node;
-                let mut count = 0usize;
-                let mut cur = list.head;
-                while !cur.is_null() {
-                    count += 1;
-                    cur = unsafe { (*cur).next };
-                }
-                list.size = count as u32;
-            }
-        }
-    }
-
-    /// JIT capability checks — always true for linked-list backends.
-    pub fn all_values_small(&self) -> bool {
-        true
-    }
-
-    #[cfg(not(feature = "bigint-backend"))]
-    #[inline(always)]
-    pub fn all_jit_compatible(&self) -> bool {
-        true
-    }
-
-    #[cfg(feature = "bigint-backend")]
-    #[inline(always)]
-    pub fn all_jit_compatible(&self) -> bool {
-        true
     }
 }
 

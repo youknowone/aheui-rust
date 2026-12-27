@@ -46,16 +46,6 @@ pub mod interp {
         super::mainloop(program, None)
     }
 }
-#[cfg(feature = "jit")]
-use majit_meta::{bh_debug_enabled, spdiag_enabled};
-#[cfg(not(feature = "jit"))]
-fn spdiag_enabled() -> bool {
-    false
-}
-#[cfg(not(feature = "jit"))]
-fn bh_debug_enabled() -> bool {
-    false
-}
 #[cfg(not(feature = "jit"))]
 macro_rules! jit_merge_point {
     ($($tokens:tt)*) => {};
@@ -806,16 +796,6 @@ use ahsembler::compiler::Program;
 
 use aheui_runtime::value::*;
 
-// `MAJIT_SPDIAG` and `MAJIT_BH_DEBUG` are majit's own gates and are read
-// through `majit_meta`, so a run cannot have one half of either enabled.
-// This one is aheui's, cached outside hot loops the same way.
-
-#[cfg(feature = "jit")]
-fn check_chains_enabled() -> bool {
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("AHEUI_CHECK_CHAINS").is_some())
-}
-
 /// GC allocator for blackhole materialization of virtual `Node` values.
 ///
 /// MiniMark is the process singleton (`install_gc_standalone`); this only
@@ -888,16 +868,6 @@ impl majit_metainterp::resume::BlackholeAllocator for AheuiBlackholeAllocator {
             )
         };
     }
-}
-
-static SPDIAG_TRACE_OPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-thread_local! {
-    // Storage snapshot captured before trace walking. Recovery prints it next
-    // to the restored state to distinguish a stale state field from a stale
-    // optimized heap write.
-    static PRE_WALK_SNAPSHOT: std::cell::RefCell<String> =
-        const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Operand words each banded stack pool keeps out of its node chain.
@@ -1188,47 +1158,9 @@ impl AheuiState {
         self.storage.dispatch(self.selected)
     }
 
-    fn spdiag_dump_stacks(&self) -> String {
-        // The queue and the port are two of the three chains the collector
-        // forwards explicitly, so a dump that skips them cannot show whether a
-        // root moved. Print every storage, and cap the walk high enough that a
-        // one-node discrepancy is visible rather than truncated away.
-        let limit = std::env::var("MAJIT_SPDIAG_NODES")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(64);
-        let mut dump = String::new();
-        for i in 0..STORAGE_COUNT {
-            let mut vals: Vec<i64> = Vec::new();
-            if i == VAL_QUEUE {
-                for raw_val in self.storage.queue.iter_values() {
-                    if vals.len() >= limit {
-                        break;
-                    }
-                    let raw = unsafe { std::mem::transmute_copy::<_, i64>(&raw_val) };
-                    vals.push(if raw & 1 != 0 { raw >> 1 } else { raw });
-                }
-            } else {
-                let mut p = self.storage.dispatch(i).head() as *const u8;
-                while !p.is_null() && vals.len() < limit {
-                    let raw = unsafe { *(p as *const i64) };
-                    // bigint Val: small = (v<<1)|1; smallint Val: raw == v.
-                    vals.push(if raw & 1 != 0 { raw >> 1 } else { raw });
-                    p = unsafe { *(p.add(8) as *const *const u8) };
-                }
-            }
-            dump.push_str(&format!(
-                " stack[{i}](size={}){vals:?}",
-                self.storage.len_at(i)
-            ));
-        }
-        dump.push_str(&format!(" port.head={:?}", self.storage.port.base.head,));
-        dump
-    }
-
     /// Every storage's `size` and its `head` chain as raw addresses, so a
     /// chain/size mismatch can be read as "which node is extra/missing"
-    /// rather than just a count. `spdiag_dump_stacks` prints values only.
+    /// rather than just a count.
     #[cfg(feature = "jit")]
     fn dump_chain_addrs(&self) -> String {
         let mut dump = String::new();
@@ -1279,30 +1211,13 @@ impl AheuiState {
 
     #[cfg(feature = "jit")]
     fn refresh_state_from_storage(&mut self) {
-        if spdiag_enabled() {
-            eprintln!(
-                "@@@SPDIAG recover output_bytes={} selected={} old_stacksize={} new_stacksize={}{}",
-                aheui_io::output_total_bytes(),
-                self.selected,
-                self.stacksize,
-                self.storage.len_at(self.selected),
-                self.spdiag_dump_stacks(),
-            );
-            PRE_WALK_SNAPSHOT.with(|s| eprintln!("@@@SPDIAG pre-walk-snapshot{}", s.borrow()));
-            SPDIAG_TRACE_OPS.store(300, std::sync::atomic::Ordering::Relaxed);
-        }
         self.bind_storage_ref();
         // Recover does not receive the green pc/program, so it cannot name
         // only the current OP_MOV operand. Check every storage; this
         // includes any OP_MOV target distinct from `selected`, and the
         // queue and port, whose chains the collector forwards as roots of
         // their own.
-        //
-        // A release build runs the same walk under `AHEUI_CHECK_CHAINS`: the
-        // chains that break under the compiled path hold thousands of nodes,
-        // which `spdiag_dump_stacks` truncates away, and a debug build is too
-        // slow to reach the failure.
-        if cfg!(debug_assertions) || check_chains_enabled() {
+        if cfg!(debug_assertions) {
             if let Some(err) = self.storage.check_chains() {
                 panic!("check_chains: {err}\n{}", self.dump_chain_addrs());
             }
@@ -1372,80 +1287,6 @@ impl Drop for AheuiStateGcGuard {
     }
 }
 
-thread_local! {
-    /// Raw `*const Storage` set before each `jit_merge_point!`. Output shims
-    /// use it to inspect the walk's shared-storage state while execution is
-    /// inside `JitCodeMachine`, where mainloop recovery diagnostics cannot
-    /// observe it.
-    static WALK_STORAGE_PTR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn dump_storage_ptr(ptr: usize) -> String {
-    if ptr == 0 {
-        return String::new();
-    }
-    let storage = unsafe { &*(ptr as *const Storage) };
-    let mut dump = String::new();
-    for i in 0..STORAGE_COUNT {
-        if storage.len_at(i) == 0 {
-            continue;
-        }
-        let mut p = storage.dispatch(i).head() as *const u8;
-        let mut vals: Vec<i64> = Vec::new();
-        while !p.is_null() && vals.len() < 8 {
-            let raw = unsafe { *(p as *const i64) };
-            vals.push(if raw & 1 != 0 { raw >> 1 } else { raw });
-            p = unsafe { *(p.add(8) as *const *const u8) };
-        }
-        dump.push_str(&format!(" stack[{i}]={vals:?}"));
-    }
-    dump
-}
-
-/// The `out` byte range `@@@WALKEMIT` reports, from `MAJIT_SPDIAG_FROM` /
-/// `MAJIT_SPDIAG_TO`.
-///
-/// A window rather than the whole run, because a program emitting hundreds of
-/// kilobytes buries the one write being chased. Which window is interesting
-/// depends on where the run being diagnosed first diverged, so it is a knob
-/// rather than a constant.
-fn spdiag_window() -> (u64, u64) {
-    static WINDOW: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-    *WINDOW.get_or_init(|| {
-        let read = |name: &str, fallback: u64| {
-            std::env::var(name)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(fallback)
-        };
-        (
-            read("MAJIT_SPDIAG_FROM", 1000),
-            read("MAJIT_SPDIAG_TO", 3000),
-        )
-    })
-}
-
-/// Report one value emitted from COMPILED code.
-///
-/// Only the JIT shims call this; the interpreter arms write through
-/// `aheui_io` directly. That asymmetry is the point — a diverging byte that
-/// appears here was produced by a trace, and one that does not was produced by
-/// the interpreter after a guard sent it back.
-fn walk_emit_log(kind: &str, value: i64) {
-    if !spdiag_enabled() {
-        return;
-    }
-    let out = aheui_io::output_total_bytes();
-    let (from, to) = spdiag_window();
-    if !(from..=to).contains(&out) {
-        return;
-    }
-    eprintln!(
-        "@@@WALKEMIT {kind} out={out} val={value}{}",
-        dump_storage_ptr(WALK_STORAGE_PTR.with(|c| c.get()))
-    );
-}
-
 /// io-shim target for `aheui_io::output_write_number(&r)`.
 ///
 /// The recorded call carries the raw `Val` word — a tagged smallint or a
@@ -1455,10 +1296,6 @@ fn walk_emit_log(kind: &str, value: i64) {
 /// interleaves wrongly with interpreter output.
 extern "C" fn jit_write_number(value: i64) {
     let v: Val = unsafe { std::mem::transmute(value) };
-    if bh_debug_enabled() {
-        eprintln!("[io-debug] jit_write_number raw={value}");
-    }
-    walk_emit_log("num", value);
     aheui_io::output_write_number(&v);
 }
 
@@ -1466,7 +1303,6 @@ extern "C" fn jit_write_number(value: i64) {
 /// as [`jit_write_number`].
 extern "C" fn jit_write_utf8(value: i64) {
     let v: Val = unsafe { std::mem::transmute(value) };
-    walk_emit_log("utf8", value);
     aheui_io::output_write_utf8(&v);
 }
 
@@ -1634,95 +1470,6 @@ extern "C" fn jit_storage_cmp(pool_ptr: usize, target: usize) {
 /// (`residual_ref_cannot_raise_wrapped`). `#[dont_look_inside_cannot_raise]`
 /// emits the `__majit_call_policy_*` trace/concrete targets the wrapped-ref
 /// lowering reads; the `usize` carrier round-trips the pointer bits.
-/// Cached `MAJIT_HANDOFF` flag. Elidable so a false result folds the
-/// in-loop diagnostic away instead of recording OnceLock/atomics every
-/// opcode.
-#[cfg_attr(not(feature = "diag"), allow(dead_code))]
-#[cfg_attr(feature = "jit", majit_macros::dont_look_inside_cannot_raise)]
-fn handoff_enabled() -> bool {
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("MAJIT_HANDOFF").is_some())
-}
-
-#[cfg_attr(not(feature = "diag"), allow(dead_code))]
-#[cfg_attr(feature = "jit", majit_macros::dont_look_inside)]
-fn maybe_log_handoff(program: &Program, pc: usize, state: &AheuiState) {
-    if !handoff_enabled() {
-        return;
-    }
-    let out = aheui_io::output_total_bytes();
-    static HLATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static HCOUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    static HAT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static HCAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let at: u64 = *HAT.get_or_init(|| {
-        std::env::var("MAJIT_HANDOFF_AT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(2085)
-    });
-    let hcap: u32 = *HCAP.get_or_init(|| {
-        std::env::var("MAJIT_HANDOFF_CAP")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1500)
-    });
-    if !HLATCH.load(std::sync::atomic::Ordering::Relaxed) && out >= at {
-        HLATCH.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    if HLATCH.load(std::sync::atomic::Ordering::Relaxed) {
-        let n = HCOUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n < hcap {
-            let op0 = program.get_op(pc);
-            eprintln!(
-                "@@@HANDOFF#{n} pc={pc} op={op0} out={out} ss={} sel={}{}",
-                state.stacksize,
-                state.selected,
-                state.spdiag_dump_stacks(),
-            );
-        }
-    }
-}
-
-#[cfg_attr(not(feature = "diag"), allow(dead_code))]
-#[cfg_attr(feature = "jit", majit_macros::dont_look_inside)]
-fn maybe_spdiag_pre_op(state: &AheuiState, op: u8) {
-    let out = aheui_io::output_total_bytes();
-    if (1240..=1260).contains(&out) {
-        let snap = format!(
-            " out={out} selected={}{}",
-            state.selected,
-            state.spdiag_dump_stacks()
-        );
-        PRE_WALK_SNAPSHOT.with(|s| *s.borrow_mut() = snap);
-    }
-    if op == 19 || op == 20 {
-        if (1000..=3000).contains(&out) {
-            eprintln!(
-                "@@@MAINEMIT op={op} out={out} selected={}{}",
-                state.selected,
-                state.spdiag_dump_stacks(),
-            );
-        }
-    }
-}
-
-#[cfg_attr(not(feature = "diag"), allow(dead_code))]
-#[cfg_attr(feature = "jit", majit_macros::dont_look_inside)]
-fn maybe_spdiag_resume_op(pc: usize, op: u8, stackok: bool, state: &AheuiState) {
-    if SPDIAG_TRACE_OPS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        return;
-    }
-    SPDIAG_TRACE_OPS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    eprintln!(
-        "@@@SPDIAG resume-op pc={pc} op={op} stacksize={} selected={} stackok={stackok} out={}{}",
-        state.stacksize,
-        state.selected,
-        aheui_io::output_total_bytes(),
-        state.spdiag_dump_stacks(),
-    );
-}
-
 #[cfg_attr(feature = "jit", majit_macros::dont_look_inside_cannot_raise)]
 fn jit_sel_get_ref(pool_ptr: usize, selected: usize) -> usize {
     debug_assert_native_storage_ptr(pool_ptr);
@@ -1898,11 +1645,6 @@ unsafe fn walk_aheui_const_ptr_holders(
         jit_write_number => residual_void,
         jit_write_utf8 => residual_void,
         jit_bigint_mode => elidable_int_cannot_raise,
-        handoff_enabled => elidable_int_cannot_raise,
-        maybe_log_handoff => residual_void_cannot_raise,
-        maybe_spdiag_pre_op => residual_void_cannot_raise,
-        maybe_spdiag_resume_op => residual_void_cannot_raise,
-        spdiag_enabled => elidable_int_cannot_raise,
         // Method-call results consumed as values are lowered through
         // `lower_method_call_value`.
         Program::get_req_size => elidable_int_cannot_raise,
@@ -2251,11 +1993,6 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
     // reclaimed by MiniMark.
     // SAFETY: `state` stays at this address for the rest of the mainloop.
     let _roots = unsafe { aheui_runtime::storage::GcRootsGuard::new(&mut *state.storage) };
-    // Publish the storage for the output shims' diagnostic dump. It is taken
-    // from the same stationary `state` as the roots above, so the pointer does
-    // not change for the life of the run: it is published here, once, next to
-    // the other publications of it, rather than before every merge point.
-    WALK_STORAGE_PTR.with(|c| c.set((&*state.storage) as *const Storage as usize));
 
     // RPython `warmspot.py` `make_jitcodes() →
     // finish_setup(codewriter)` parity for state-field JIT: register the
@@ -2272,33 +2009,7 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         meta.install_canonical_liveness(&mut driver);
     }
 
-    if let Ok(range) = std::env::var("MAJIT_PROGDUMP") {
-        if let Some((s, e)) = range.split_once(':') {
-            let (s, e): (usize, usize) = (s.parse().unwrap_or(0), e.parse().unwrap_or(0));
-            for p in s..e.min(program.size) {
-                let op = program.get_op(p);
-                let name = ahsembler::consts::OP_NAMES
-                    .get(op as usize)
-                    .copied()
-                    .flatten()
-                    .unwrap_or("?");
-                eprintln!(
-                    "@@@PROG pc={p} op={op}({name}) label={} operand={} req={}",
-                    program.get_label(p),
-                    program.get_operand(p),
-                    program.get_req_size(p),
-                );
-            }
-        }
-    }
     while pc < program.size {
-        // Per-opcode MAJIT_HANDOFF / MAJIT_SPDIAG diagnostics exist only in
-        // a `diag` build. The enabled flag is elidable so a false result
-        // folds this call out of the recorded trace.
-        #[cfg(feature = "diag")]
-        if handoff_enabled() {
-            maybe_log_handoff(program, pc, &state);
-        }
         let mut stackok = program.get_req_size(pc) as i64 <= state.stacksize;
         // `kind` is the function-scope local (`aheui.py mainloop`'s
         // `is_queue`). Do not rebind it here: OP_SEL assigns that binding,
@@ -2331,11 +2042,6 @@ pub fn mainloop(program: &Program, threshold: Option<u32>) -> Val {
         // `guard_value(selected)` is emitted and the loop closes through the
         // real back-edge instead of being rejected as an invalid loop.
         let op = program.get_op(pc);
-        #[cfg(feature = "diag")]
-        if spdiag_enabled() {
-            maybe_spdiag_pre_op(&state, op);
-            maybe_spdiag_resume_op(pc, op, stackok, &state);
-        }
         // Per-op stack-size delta gated on stackok. When a guarded op
         // (OP_STACKDEL > 0) is skipped because the stack is too small,
         // its delta must also be skipped to keep stacksize in sync with

@@ -331,13 +331,6 @@ pub fn raw_mode_exit_count() -> usize {
     RAW_MODE_EXITS.load(Ordering::Relaxed)
 }
 
-/// Report each dual-mode transition on stderr under `AHEUI_DUAL_LOG`, the way
-/// `AHEUI_GC_LOG` reports collections.
-fn dual_log_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("AHEUI_DUAL_LOG").is_some())
-}
-
 /// `AHEUI_DUAL=0` makes [`start_in_raw_mode`] a no-op, so the run stays tagged
 /// from the start.
 ///
@@ -367,19 +360,10 @@ fn dual_mode_enabled() -> bool {
 /// process because `set_gc_roots` is a single global slot.
 pub fn start_in_raw_mode() {
     if !dual_mode_enabled() {
-        if dual_log_enabled() {
-            eprintln!("@@@DUAL start refused: AHEUI_DUAL=0");
-        }
         return;
     }
     if RAW_MODE_EXITS.load(Ordering::Relaxed) != 0 {
-        if dual_log_enabled() {
-            eprintln!("@@@DUAL start refused: this process already left mode 0");
-        }
         return;
-    }
-    if dual_log_enabled() {
-        eprintln!("@@@DUAL start mode=0");
     }
     BIGINT_MODE.store(false, Ordering::Relaxed);
 }
@@ -404,9 +388,6 @@ fn leave_raw_mode() {
     );
     BIGINT_MODE.store(true, Ordering::Relaxed);
     RAW_MODE_EXITS.fetch_add(1, Ordering::Relaxed);
-    if dual_log_enabled() {
-        eprintln!("@@@DUAL flip mode=1");
-    }
 }
 
 /// Leave mode 0 on behalf of a binary op that has already popped `a` and `b`,

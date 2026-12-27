@@ -352,20 +352,9 @@ fn run_program(args: RunArgs) -> Result<(), Box<dyn Error>> {
 
     #[cfg(feature = "jit")]
     if args.use_jit() {
-        let repeats = std::env::var("AHEUI_REPEAT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1u32);
-        let mut exitcode = None;
-        for i in 0..repeats {
-            let t0 = Instant::now();
-            exitcode = Some(aheui_jit::mainloop(&program, aheui_jit::jit_threshold()));
-            eprintln!("[repeat {i}] {:?}", t0.elapsed());
-        }
+        let exitcode = aheui_jit::mainloop(&program, aheui_jit::jit_threshold());
         maybe_print_jit_stats();
-        exit_with(exit_code_to_i32(
-            exitcode.expect("AHEUI_REPEAT must be >= 1"),
-        ));
+        exit_with(exit_code_to_i32(exitcode));
     }
 
     #[cfg(feature = "naive")]
