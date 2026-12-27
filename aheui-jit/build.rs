@@ -1,11 +1,7 @@
 //! Generate LLBC helper artifacts for aheuinterpreter's macro-owned portal.
 
-#[path = "src/jit/call_spec.rs"]
-mod call_spec;
 #[path = "src/jit/helper_spec.rs"]
 mod helper_spec;
-#[path = "src/jit/virtualizable_spec.rs"]
-mod virtualizable_spec;
 
 fn main() {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -106,30 +102,7 @@ fn main() {
         &helper_roots,
         &majit_translate::AnalyzeConfig {
             pipeline: majit_translate::PipelineConfig {
-                transform: majit_translate::GraphTransformConfig {
-                    vable_fields: virtualizable_spec::AHEUI_VABLE_FIELDS
-                        .iter()
-                        .map(|(name, idx)| {
-                            majit_translate::VirtualizableFieldDescriptor::new(
-                                *name,
-                                Some(virtualizable_spec::AHEUI_VABLE_OWNER_ROOT.to_string()),
-                                *idx,
-                            )
-                        })
-                        .collect(),
-                    vable_arrays: virtualizable_spec::AHEUI_VABLE_ARRAYS
-                        .iter()
-                        .map(|(name, idx)| {
-                            majit_translate::VirtualizableFieldDescriptor::new(
-                                *name,
-                                Some(virtualizable_spec::AHEUI_VABLE_OWNER_ROOT.to_string()),
-                                *idx,
-                            )
-                        })
-                        .collect(),
-                    call_effects: build_call_effect_overrides(),
-                    ..Default::default()
-                },
+                transform: majit_translate::GraphTransformConfig::default(),
                 register_trait_families: Vec::new(),
                 // The live portal is macro-generated in aheuinterpreter.
                 jit_drivers: Vec::new(),
@@ -217,28 +190,4 @@ fn main() {
     for path in &source_paths {
         println!("cargo::rerun-if-changed={path}");
     }
-    println!("cargo::rerun-if-changed=src/jit/virtualizable_spec.rs");
-    println!("cargo::rerun-if-changed=src/jit/call_spec.rs");
-}
-
-fn build_call_effect_overrides() -> Vec<majit_translate::CallEffectOverride> {
-    call_spec::AHEUI_CALL_EFFECTS
-        .iter()
-        .map(|spec| {
-            let target = match spec.target {
-                call_spec::CallTargetSpec::Method {
-                    name,
-                    receiver_root,
-                } => majit_translate::CallTarget::method(name, Some(receiver_root.to_string())),
-                call_spec::CallTargetSpec::FunctionPath(segments) => {
-                    majit_translate::CallTarget::function_path(segments.iter().copied())
-                }
-            };
-            let effect = match spec.effect {
-                call_spec::CallEffectKind::Elidable => majit_translate::CallEffectKind::Elidable,
-                call_spec::CallEffectKind::Residual => majit_translate::CallEffectKind::Residual,
-            };
-            majit_translate::CallEffectOverride::new(target, effect)
-        })
-        .collect()
 }
