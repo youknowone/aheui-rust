@@ -168,9 +168,6 @@ pub fn stack_add(stack: usize) {
         super::linkedlist::ListBase::head => i64,
         super::linkedlist::Stack::buf => i64,
     },
-    calls = {
-        val_add => elidable_int,
-    },
     native_int_binops = { val_add => IntAdd },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
@@ -236,9 +233,6 @@ pub fn stack_sub(stack: usize) {
     array_fields = {
         super::linkedlist::ListBase::head => i64,
         super::linkedlist::Stack::buf => i64,
-    },
-    calls = {
-        val_sub => elidable_int,
     },
     native_int_binops = { val_sub => IntSub },
     inlined_prefix = {
@@ -314,9 +308,6 @@ pub fn stack_mul(stack: usize) {
     array_fields = {
         super::linkedlist::ListBase::head => i64,
         super::linkedlist::Stack::buf => i64,
-    },
-    calls = {
-        val_mul => elidable_int,
     },
     native_int_binops = { val_mul => IntMul },
     inlined_prefix = {
@@ -428,8 +419,6 @@ pub fn stack_cmp(stack: usize) {
     array_fields = {
         super::linkedlist::ListBase::head => i64,
         super::linkedlist::Stack::buf => i64,
-    },
-    calls = {
     },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
@@ -619,7 +608,6 @@ pub fn queue_add(queue: usize) {
     },
     calls = {
         queue_overflow => residual_void,
-        val_add => elidable_int,
     },
     native_int_binops = { val_add => IntAdd },
     inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
@@ -698,7 +686,6 @@ pub fn queue_sub(queue: usize) {
     },
     calls = {
         queue_overflow => residual_void,
-        val_sub => elidable_int,
     },
     native_int_binops = { val_sub => IntSub },
     inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
@@ -782,7 +769,6 @@ pub fn queue_mul(queue: usize) {
     },
     calls = {
         queue_overflow => residual_void,
-        val_mul => elidable_int,
     },
     native_int_binops = { val_mul => IntMul },
     inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
@@ -1065,8 +1051,6 @@ pub fn stack_mul_raw(stack: usize) {
     array_fields = {
         super::linkedlist::ListBase::head => i64,
         super::linkedlist::Stack::buf => i64,
-    },
-    calls = {
     },
     native_int_binops = { val_ge_raw => IntGe },
     inlined_prefix = {
