@@ -7,6 +7,7 @@ import argparse
 import dataclasses
 import os
 from pathlib import Path
+import re
 import shutil
 import statistics
 import subprocess
@@ -18,12 +19,16 @@ ROOT = Path(__file__).resolve().parents[1]
 SNIPPETS = ROOT / "snippets"
 WORK = ROOT / "target" / "snippet-matrix"
 BIN_DIR = WORK / "bin"
+PROGRAM_DIR = WORK / "programs"
+GENERATED_TARGET = WORK / "generated-target"
+TIMING_RE = re.compile(rb"\[snippet-matrix\] median_ns=(\d+) repeats=(\d+) exit=(-?\d+)")
 
+COMPA_BACKENDS = ("compaheuiler/rust", "compaheuiler/c", "compaheuiler/cranelift")
 INTERP_FEATURES = {
     "aheuinterpreter/malachite": "malachite-bigint",
     "aheuinterpreter/num-bigint": "num-bigint",
 }
-BACKENDS = tuple(INTERP_FEATURES)
+BACKENDS = COMPA_BACKENDS + tuple(INTERP_FEATURES)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -115,12 +120,42 @@ def copy_executable(source: Path, destination: Path) -> None:
 
 def build_backends() -> dict[str, Path]:
     BIN_DIR.mkdir(parents=True, exist_ok=True)
+    PROGRAM_DIR.mkdir(parents=True, exist_ok=True)
 
     # No `--locked`: `Cargo.lock` is not tracked (`.gitignore`), so a fresh
     # checkout has none to honour and cargo refuses to create one under the
     # flag. The majit dependencies are pinned by exact git rev in
     # `Cargo.toml`, which is where this matrix's reproducibility comes from.
-    binaries = {}
+    compa_build = run_command(
+        [
+            "cargo",
+            "build",
+            "--release",
+            "-p",
+            "compaheuiler",
+            "--features",
+            "cranelift,malachite-bigint",
+            "--bin",
+            "compaheuiler",
+            "--example",
+            "cranelift_snippet_runner",
+        ],
+        timeout=1_800,
+        build=True,
+    )
+    require_success(compa_build, "compaheuiler backend build")
+    compa = BIN_DIR / "compaheuiler"
+    cranelift_runner = BIN_DIR / "cranelift-snippet-runner"
+    copy_executable(ROOT / "target/release/compaheuiler", compa)
+    copy_executable(
+        ROOT / "target/release/examples/cranelift_snippet_runner",
+        cranelift_runner,
+    )
+
+    binaries = {
+        "compaheuiler/compiler": compa,
+        "compaheuiler/cranelift": cranelift_runner,
+    }
     for backend, feature in INTERP_FEATURES.items():
         build = run_command(
             [
@@ -142,6 +177,39 @@ def build_backends() -> dict[str, Path]:
         destination = BIN_DIR / backend.replace("/", "-")
         copy_executable(ROOT / "target/release/examples/snippet_runner", destination)
         binaries[backend] = destination
+    return binaries
+
+
+def compile_compaheuiler_programs(
+    snippets: list[Snippet], compiler: Path
+) -> dict[str, dict[str, Path]]:
+    binaries: dict[str, dict[str, Path]] = {backend: {} for backend in COMPA_BACKENDS[:2]}
+    env = dict(os.environ)
+    env["COMPAHEUILER_GENERATED_TARGET_DIR"] = str(GENERATED_TARGET.resolve())
+    for backend, codegen in zip(COMPA_BACKENDS[:2], ("rust", "c")):
+        backend_dir = PROGRAM_DIR / codegen
+        backend_dir.mkdir(parents=True, exist_ok=True)
+        for index, snippet in enumerate(snippets, 1):
+            output = backend_dir / snippet.name.replace("/", "-")
+            print(f"[{backend}] compile {index}/{len(snippets)} {snippet.name}", flush=True)
+            proc = run_command(
+                [
+                    compiler,
+                    snippet.source,
+                    "-O",
+                    "3",
+                    "--codegen",
+                    codegen,
+                    "-o",
+                    output,
+                ],
+                env=env,
+                timeout=600,
+                log=False,
+                build=True,
+            )
+            require_success(proc, f"{backend} compile {snippet.name}")
+            binaries[backend][snippet.name] = output
     return binaries
 
 
@@ -180,14 +248,49 @@ def time_external(
     return int(statistics.median(elapsed)), None
 
 
+def time_cranelift(
+    runner: Path, snippet: Snippet, repeats: int
+) -> tuple[int | None, str | None]:
+    try:
+        proc = run_command(
+            [runner, snippet.source, str(repeats)],
+            input_bytes=snippet.stdin,
+            timeout=300,
+            log=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "timed out after 300 seconds"
+    error = validate_run(snippet, proc)
+    if error:
+        return None, error
+    match = TIMING_RE.search(proc.stderr)
+    if not match:
+        return None, "Cranelift runner did not report its execution time"
+    return int(match.group(1)), None
+
+
 def run_matrix(
     snippets: list[Snippet],
     binaries: dict[str, Path],
+    compiled: dict[str, dict[str, Path]],
     repeats: int,
 ) -> dict[str, BackendResult]:
     results = {backend: BackendResult() for backend in BACKENDS}
     for index, snippet in enumerate(snippets, 1):
         print(f"run {index}/{len(snippets)} {snippet.name}", flush=True)
+        for backend in COMPA_BACKENDS[:2]:
+            elapsed, error = time_external([compiled[backend][snippet.name]], snippet, repeats)
+            if error:
+                results[backend].errors[snippet.name] = error
+            else:
+                results[backend].times_ns[snippet.name] = elapsed or 0
+
+        elapsed, error = time_cranelift(binaries["compaheuiler/cranelift"], snippet, repeats)
+        if error:
+            results["compaheuiler/cranelift"].errors[snippet.name] = error
+        else:
+            results["compaheuiler/cranelift"].times_ns[snippet.name] = elapsed or 0
+
         for backend in INTERP_FEATURES:
             elapsed, error = time_external(
                 [binaries[backend], snippet.source], snippet, repeats
@@ -212,6 +315,9 @@ def make_report(
     snippets: list[Snippet], results: dict[str, BackendResult], repeats: int
 ) -> str:
     labels = {
+        "compaheuiler/rust": "compaheuiler Rust",
+        "compaheuiler/c": "compaheuiler C",
+        "compaheuiler/cranelift": "compaheuiler Cranelift",
         "aheuinterpreter/malachite": "aheuinterpreter malachite",
         "aheuinterpreter/num-bigint": "aheuinterpreter num-bigint",
     }
@@ -240,8 +346,8 @@ def make_report(
             "<details>",
             "<summary>snippet별 실행 시간</summary>",
             "",
-            "| snippet | malachite | num-bigint |",
-            "|---|---:|---:|",
+            "| snippet | Rust | C | Cranelift | malachite | num-bigint |",
+            "|---|---:|---:|---:|---:|---:|",
         ]
     )
     for snippet in snippets:
@@ -270,6 +376,8 @@ def make_report(
         [
             "측정 범위:",
             "",
+            "- Rust/C는 생성된 실행 파일의 process wall time입니다.",
+            "- Cranelift는 source와 CFG를 한 번 컴파일한 뒤 `JitFunction::execute_buffered`만 잰 시간입니다.",
             "- aheuinterpreter는 source parse와 process 시작을 포함한 CLI wall time입니다.",
             "- timing은 정보 제공용이며 regression threshold로 사용하지 않습니다.",
             "",
@@ -313,7 +421,8 @@ def main() -> int:
     try:
         snippets = discover_snippets(args.snippet)
         binaries = build_backends()
-        results = run_matrix(snippets, binaries, args.repeats)
+        compiled = compile_compaheuiler_programs(snippets, binaries["compaheuiler/compiler"])
+        results = run_matrix(snippets, binaries, compiled, args.repeats)
         report = make_report(snippets, results, args.repeats)
         status = 1 if any(result.errors for result in results.values()) else 0
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
