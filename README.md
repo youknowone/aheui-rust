@@ -74,20 +74,12 @@ It forces `CARGO_BUILD_JOBS=1`, `RUST_TEST_THREADS=1` and serial LLBC layouts.
 It refuses native macOS execution. For example, in a Linux VM capped at 4 GiB:
 
 ```sh
-python3 ../scripts/run-limited.py --memory-mib 3072 --process-mib 2048 --file-mib 512 --seconds 1800 -- cargo test -p compaheuiler --test bigint_test process::tests
+python3 ../scripts/run-limited.py --memory-mib 3072 --process-mib 2048 --file-mib 512 --seconds 1800 -- cargo test -p aheui-runtime
 ```
 
 Corpus scripts spool stdout/stderr into size-limited temporary files instead of
 accumulating unlimited output in RAM. This does not replace the VM memory cap:
 the program under test can still have an allocation or non-termination bug.
-
-Generated C/Rust programs reclaim unreachable boxed integers at block entries,
-including inner self-loops. Stack slots, queues, ports and the sticky port value
-are roots; register temporaries are flushed before control leaves a block.
-Raw/tagged representation is unchanged. Collection is deferred during raw mode
-and within arithmetic operations, and its threshold grows with live bigint data.
-The bigint integration tests force collection at every tagged block entry;
-`bigint_collection` also checks reclamation and root preservation directly.
 
 ```sh
 cargo test --workspace --features dynasm --no-fail-fast
