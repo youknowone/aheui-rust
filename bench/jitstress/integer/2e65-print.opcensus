@@ -1,7 +1,7 @@
 exit=0
-op.GcLoadI=8
-op.GcLoadIndexedI=4
-op.GcLoadR=6
+op.GcLoadI=7
+op.GcLoadIndexedI=2
+op.GcLoadR=7
 op.GcStore=4
 op.GcStoreIndexed=4
 op.GuardFalse=4
@@ -20,5 +20,5 @@ op.Label=2
 op.SameAsI=2
 op.SameAsR=1
 out_bytes=20
-total_ops=57
+total_ops=55
 traces=1

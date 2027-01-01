@@ -10,6 +10,7 @@
 //!   * `jit_compile_wasm` / `jit_replace_wasm` / `jit_free_wasm` — compile an
 //!     emitted trace module against the guest's own memory and function table,
 //!     and publish it under a table index the guest keeps as its handle.
+//!   * `jit_has_wide_arithmetic` — whether traces may emit wide integer operations.
 //!   * `jit_execute_wasm` — call a published trace by that index.
 //!   * `jit_call_host` — perform a residual call on the guest's behalf,
 //!     reflecting the callee's real wasm signature.
@@ -252,6 +253,8 @@ mod cache_tests {
 fn run(module_path: &Path, dirs: &[DirMapping], guest_args: &[String]) -> Result<i32> {
     let mut config = Config::new();
     config.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
+    // Keep the engine in sync with the capability advertised by add_majit_host.
+    config.wasm_wide_arithmetic(true);
     let counting_fuel = fuel_count_enabled();
     config.consume_fuel(counting_fuel);
     let cache = if std::env::var_os("AHEUI_WASM_NO_MODULE_CACHE").is_some() {
@@ -368,6 +371,7 @@ fn report_stats(host: &Host) {
 }
 
 fn add_majit_host(linker: &mut Linker<Host>) -> Result<()> {
+    linker.func_wrap("majit_host", "jit_has_wide_arithmetic", || -> u32 { 1 })?;
     linker.func_wrap(
         "majit_host",
         "jit_compile_wasm",

@@ -211,8 +211,8 @@ mod tests {
     /// Every helper the mainloop names with `inline_pipeline_int` must end in a
     /// typed return opcode.
     ///
-    /// `lower_value.rs` reads the callee's trailing return to learn which
-    /// register carries the result, and a helper whose last block is a join
+    /// `lower_value.rs` reads the callee's trailing return to learn the
+    /// result bank, and a helper whose last block is a join
     /// instead of a return fails there — at aheui startup, as a panic, with no
     /// mention of which helper is at fault. Checking it here names the helper.
     #[test]
@@ -235,7 +235,7 @@ mod tests {
             let jitcode = pipeline_jitcode_by_name(name)
                 .unwrap_or_else(|| panic!("pipeline jitcode `{name}` is missing"));
             assert!(
-                jitcode.trailing_return_info().is_some(),
+                jitcode.trailing_return_kind().is_some(),
                 "`{name}` does not end in a typed return opcode; \
                  its last bytes are {:?}",
                 &jitcode.code[jitcode.code.len().saturating_sub(8)..],
