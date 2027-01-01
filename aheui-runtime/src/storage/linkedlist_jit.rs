@@ -43,7 +43,7 @@ pub fn stack_ensure_buf(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         stack_ensure_buf => residual_void,
@@ -79,7 +79,7 @@ pub fn stack_push(stack: usize, value: Val) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
@@ -103,7 +103,7 @@ pub fn stack_pop(stack: usize) -> Val {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
@@ -129,7 +129,7 @@ pub fn stack_swap(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         val_add => elidable_int,
@@ -166,7 +166,7 @@ pub fn stack_add(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     native_int_binops = { val_add => IntAdd },
     inlined_prefix = {
@@ -195,7 +195,7 @@ pub fn stack_add(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         val_sub => elidable_int,
@@ -232,7 +232,7 @@ pub fn stack_sub(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     native_int_binops = { val_sub => IntSub },
     inlined_prefix = {
@@ -261,7 +261,7 @@ pub fn stack_sub(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         val_mul => elidable_int,
@@ -307,7 +307,7 @@ pub fn stack_mul(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     native_int_binops = { val_mul => IntMul },
     inlined_prefix = {
@@ -346,7 +346,7 @@ pub fn stack_mod(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         stack_ensure_buf => residual_void,
@@ -382,7 +382,7 @@ pub fn stack_dup(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         val_ge_jit => elidable_int,
@@ -418,7 +418,7 @@ pub fn stack_cmp(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     inlined_prefix = {
         super::linkedlist::Stack::base => super::linkedlist::ListBase,
@@ -462,7 +462,7 @@ pub fn queue_overflow(_queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = { queue_overflow => residual_void },
     inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
@@ -487,7 +487,7 @@ pub fn queue_push(queue: usize, value: Val) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
@@ -509,7 +509,7 @@ pub fn queue_pop(queue: usize) -> Val {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
 )]
@@ -533,7 +533,7 @@ pub fn queue_swap(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = { queue_overflow => residual_void },
     inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
@@ -562,7 +562,7 @@ pub fn queue_dup(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -604,7 +604,7 @@ pub fn queue_add(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -640,7 +640,7 @@ pub fn queue_add(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -682,7 +682,7 @@ pub fn queue_sub(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -718,7 +718,7 @@ pub fn queue_sub(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -765,7 +765,7 @@ pub fn queue_mul(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -801,7 +801,7 @@ pub fn queue_mul(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -837,7 +837,7 @@ pub fn queue_div(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -873,7 +873,7 @@ pub fn queue_mod(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -914,7 +914,7 @@ pub fn queue_cmp(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = { queue_overflow => residual_void },
     inlined_prefix = { super::linkedlist::Queue::base => super::linkedlist::ListBase },
@@ -948,7 +948,7 @@ pub fn queue_cmp(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         val_add => elidable_int,
@@ -982,7 +982,7 @@ pub fn stack_add_raw(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         val_sub => elidable_int,
@@ -1016,7 +1016,7 @@ pub fn stack_sub_raw(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         val_mul => elidable_int,
@@ -1050,7 +1050,7 @@ pub fn stack_mul_raw(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     native_int_binops = { val_ge_raw => IntGe },
     inlined_prefix = {
@@ -1079,7 +1079,7 @@ pub fn stack_cmp_raw(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         val_div => elidable_int,
@@ -1120,7 +1120,7 @@ pub fn stack_div_raw(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Stack::buf => i64,
+        super::linkedlist::Stack::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         val_mod_raw => elidable_int_cannot_raise,
@@ -1151,7 +1151,7 @@ pub fn stack_mod_raw(stack: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -1190,7 +1190,7 @@ pub fn queue_add_raw(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -1229,7 +1229,7 @@ pub fn queue_sub_raw(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -1268,7 +1268,7 @@ pub fn queue_mul_raw(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -1304,7 +1304,7 @@ pub fn queue_cmp_raw(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,
@@ -1345,7 +1345,7 @@ pub fn queue_div_raw(queue: usize) {
     },
     array_fields = {
         super::linkedlist::ListBase::head => i64,
-        super::linkedlist::Queue::buf => i64,
+        super::linkedlist::Queue::buf => i64 in super::linkedlist::ValBuffer,
     },
     calls = {
         queue_overflow => residual_void,

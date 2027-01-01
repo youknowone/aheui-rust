@@ -1,7 +1,7 @@
 exit=0
-op.GcLoadI=69
+op.GcLoadI=68
 op.GcLoadIndexedI=2
-op.GcLoadR=4
+op.GcLoadR=5
 op.GcStore=2
 op.GuardNoOverflow=2
 op.GuardTrue=2

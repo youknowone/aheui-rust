@@ -165,13 +165,31 @@ pub trait LinkedList {
 /// queue ring. First use allocates; unused stacks stay a null `buf`.
 pub const STACK_CAP: u32 = 65536;
 
-fn alloc_val_buf(cap: usize) -> *mut Val {
-    let layout = std::alloc::Layout::array::<Val>(cap).expect("storage buf layout");
-    let ptr = unsafe { std::alloc::alloc(layout) as *mut Val };
-    if ptr.is_null() {
-        std::alloc::handle_alloc_error(layout);
-    }
-    ptr
+/// Fixed-capacity value array. Like Storage.pools, the owner keeps this
+/// block stable for its lifetime. The descriptor carries both offsets
+/// (jtransform.py rewrite_op_getarraysize). Putting items first permits
+/// a scaled register offset without an extra add on every indexed access.
+/// Tagged bigint roots are still visited only in the live part of the array.
+#[repr(C)]
+pub struct ValBuffer {
+    pub items: [Val; STACK_CAP as usize],
+    pub capacity: usize,
+}
+
+#[cfg(feature = "jit")]
+impl majit_metainterp::HasGcTypeId for ValBuffer {
+    // Native storage owns the block. No JIT NEW_ARRAY allocates it.
+    const GC_TYPE_ID: u32 = majit_ir::descr::UNSET_GC_TYPE_ID;
+}
+
+const _: () = assert!(STACK_CAP == QUEUE_CAP);
+
+fn alloc_val_buf() -> *mut ValBuffer {
+    // Val is an i64 or its transparent wrapper. All bit patterns are valid,
+    // and only slots in the live range are interpreted as tagged values.
+    let mut buf = unsafe { Box::<ValBuffer>::new_zeroed().assume_init() };
+    buf.capacity = STACK_CAP as usize;
+    Box::into_raw(buf)
 }
 
 /// LIFO storage. Values live in a buffer allocated on first push, matching
@@ -180,7 +198,7 @@ fn alloc_val_buf(cap: usize) -> *mut Val {
 #[repr(C)]
 pub struct Stack {
     pub base: ListBase,
-    pub buf: *mut Val,
+    pub buf: *mut ValBuffer,
     pub cap: u32,
 }
 
@@ -192,10 +210,9 @@ impl Default for Stack {
 
 impl Drop for Stack {
     fn drop(&mut self) {
-        if !self.buf.is_null() && self.cap > 0 {
-            let layout =
-                std::alloc::Layout::array::<Val>(self.cap as usize).expect("storage buf layout");
-            unsafe { std::alloc::dealloc(self.buf as *mut u8, layout) };
+        if !self.buf.is_null() {
+            // SAFETY: alloc_val_buf transfers sole ownership to this storage.
+            unsafe { drop(Box::from_raw(self.buf)) };
             self.buf = std::ptr::null_mut();
             self.cap = 0;
         }
@@ -215,12 +232,16 @@ impl Stack {
         if self.cap != 0 {
             return;
         }
-        self.buf = alloc_val_buf(STACK_CAP as usize);
+        self.buf = alloc_val_buf();
         self.cap = STACK_CAP;
     }
 
     fn slot(&self, index: u32) -> *mut Val {
-        unsafe { self.buf.add(index as usize) }
+        unsafe {
+            std::ptr::addr_of_mut!((*self.buf).items)
+                .cast::<Val>()
+                .add(index as usize)
+        }
     }
 
     pub fn iter_values(&self) -> impl Iterator<Item = Val> + '_ {
@@ -309,7 +330,7 @@ pub const QUEUE_MASK: u32 = QUEUE_CAP - 1;
 #[repr(C)]
 pub struct Queue {
     pub base: ListBase,
-    pub buf: *mut Val,
+    pub buf: *mut ValBuffer,
     pub cap: u32,
     pub front: u32,
 }
@@ -322,9 +343,9 @@ impl Default for Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        if !self.buf.is_null() && self.cap > 0 {
-            let layout = std::alloc::Layout::array::<Val>(self.cap as usize).expect("queue layout");
-            unsafe { std::alloc::dealloc(self.buf as *mut u8, layout) };
+        if !self.buf.is_null() {
+            // SAFETY: alloc_val_buf transfers sole ownership to this storage.
+            unsafe { drop(Box::from_raw(self.buf)) };
             self.buf = std::ptr::null_mut();
             self.cap = 0;
         }
@@ -335,7 +356,7 @@ impl Queue {
     pub fn new() -> Self {
         Queue {
             base: ListBase::new(),
-            buf: alloc_val_buf(QUEUE_CAP as usize),
+            buf: alloc_val_buf(),
             cap: QUEUE_CAP,
             front: 0,
         }
@@ -343,7 +364,11 @@ impl Queue {
 
     fn slot(&self, offset: u32) -> *mut Val {
         let idx = (self.front.wrapping_add(offset)) & QUEUE_MASK;
-        unsafe { self.buf.add(idx as usize) }
+        unsafe {
+            std::ptr::addr_of_mut!((*self.buf).items)
+                .cast::<Val>()
+                .add(idx as usize)
+        }
     }
 
     pub fn iter_values(&self) -> impl Iterator<Item = Val> + '_ {
